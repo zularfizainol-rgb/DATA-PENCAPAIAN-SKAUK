@@ -591,11 +591,14 @@ export async function fetchRecordsViaAppsScript(
   }
 
   if (!json.ok) {
-    throw new Error(json.error || 'Gagal membaca rekod daripada Google Apps Script.');
+    throw new AppsScriptActionError(json.error || 'Gagal membaca rekod daripada Google Apps Script.');
   }
 
   if (!Array.isArray(json.records)) {
-    throw new Error('Skrip Apps Script masih versi lama (belum menyokong bacaan rekod). Sila salin kod terkini dan Deploy versi baharu.');
+    throw new AppsScriptActionError(
+      'Skrip Apps Script yang di-deploy masih versi lama (belum menyokong bacaan & kemas kini rekod guru). Sila salin kod terkini dari Urus Google Sheets, tampal ke Code.gs, dan Deploy sebagai versi baharu (New version).',
+      'OLD_SCRIPT'
+    );
   }
 
   const parsedRecords: SheetRecord[] = json.records.map((r, idx) => ({

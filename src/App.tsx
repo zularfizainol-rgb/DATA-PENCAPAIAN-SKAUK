@@ -412,6 +412,7 @@ export default function App() {
   });
   const [guruPin, setGuruPin] = useState<string>(() => loadSavedGuruPin());
   const [guruPinInput, setGuruPinInput] = useState<string>(() => loadSavedGuruPin());
+  const [appsScriptOutdated, setAppsScriptOutdated] = useState(false);
   const isSheetsOnly = storageMode === 'sheets_only';
   const hasAppsScriptWrite = isSheetsOnly && Boolean(parentScriptUrl.trim());
 
@@ -475,6 +476,7 @@ export default function App() {
         if (res.config) {
           setSheetConfig(res.config);
         }
+        setAppsScriptOutdated(false);
         setRekodPajsk(res.records as RecordData[]);
         try {
           localStorage.setItem('cached_rekod_pajsk', JSON.stringify(res.records));
@@ -490,9 +492,32 @@ export default function App() {
         }
         return true;
       } catch (err) {
-        console.error('Error reading via Apps Script (sheets_only):', err);
+        const isOldScript = err instanceof AppsScriptActionError && err.code === 'OLD_SCRIPT';
+        if (isOldScript) {
+          setAppsScriptOutdated(true);
+          console.warn('Apps Script perlu dikemas kini ke versi baharu:', err.message);
+          // Cuba bacaan sementara melalui public sheet supaya paparan rekod masih tersedia
+          if (activeConfig?.spreadsheetId) {
+            try {
+              const publicRecords = await fetchRecordsFromPublicSheet(activeConfig.spreadsheetId, activeConfig.sheetTitle);
+              setRekodPajsk(publicRecords as RecordData[]);
+              try {
+                localStorage.setItem('cached_rekod_pajsk', JSON.stringify(publicRecords));
+              } catch {
+                // ignore cache error
+              }
+              setDataSource('sheets');
+              setSheetReadMode('public_sheet');
+              setSheetLastSyncAt(new Date().toLocaleTimeString('ms-MY'));
+            } catch {
+              // ignore public sheet fallback failure
+            }
+          }
+        } else {
+          console.warn('Gagal membaca melalui Apps Script (sheets_only):', err);
+        }
         if (!silent) {
-          showNotice('error', formatAppsScriptError(err, 'Gagal membaca data daripada Google Apps Script.'));
+          showNotice(isOldScript ? 'info' : 'error', formatAppsScriptError(err, 'Gagal membaca data daripada Google Apps Script.'));
         }
         return false;
       } finally {
@@ -549,6 +574,7 @@ export default function App() {
         if (res.config) {
           setSheetConfig(res.config);
         }
+        setAppsScriptOutdated(false);
         setRekodPajsk(res.records as RecordData[]);
         try {
           localStorage.setItem('cached_rekod_pajsk', JSON.stringify(res.records));
@@ -564,9 +590,15 @@ export default function App() {
         }
         return true;
       } catch (err) {
-        console.error('Error reading via Apps Script:', err);
+        const isOldScript = err instanceof AppsScriptActionError && err.code === 'OLD_SCRIPT';
+        if (isOldScript) {
+          setAppsScriptOutdated(true);
+          console.warn('Apps Script perlu dikemas kini ke versi baharu:', err.message);
+        } else {
+          console.warn('Gagal membaca melalui Apps Script:', err);
+        }
         if (!silent) {
-          showNotice('error', err instanceof Error ? err.message : 'Gagal membaca data daripada Google Apps Script.');
+          showNotice(isOldScript ? 'info' : 'error', err instanceof Error ? err.message : 'Gagal membaca data daripada Google Apps Script.');
         }
         return false;
       } finally {
@@ -2585,8 +2617,12 @@ export default function App() {
     saveParentScriptUrl(clean);
     setParentScriptUrl(clean);
     setBackupScriptInput(clean);
+    setAppsScriptOutdated(false);
     if (clean) {
       showNotice('success', 'URL Google Apps Script disimpan. Pautan ibu bapa & mod Google Sheets kini aktif.');
+      if (storageMode === 'sheets_only') {
+        void loadFromGoogleSheets(sheetConfig, false, clean);
+      }
     } else {
       showNotice('info', 'URL Google Apps Script telah dikosongkan.');
     }
@@ -2597,6 +2633,7 @@ export default function App() {
     const clean = backupScriptInput.trim();
     saveParentScriptUrl(clean);
     setParentScriptUrl(clean);
+    setAppsScriptOutdated(false);
     if (!clean) {
       showNotice('info', 'URL Apps Script telah dikosongkan.');
       return;
@@ -3295,29 +3332,57 @@ export default function App() {
         {/* Mod Google Sheets + Apps Script / Firebase Quota Fallback Banner */}
         {isSheetsOnly ? (
           <div className={`max-w-7xl mx-auto mb-6 p-4 sm:p-5 rounded-[24px] border flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4 shadow-sm ${
-            hasAppsScriptWrite
-              ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
-              : 'bg-indigo-50 border-indigo-200 text-indigo-950'
+            appsScriptOutdated
+              ? 'bg-amber-50 border-amber-300 text-amber-950'
+              : hasAppsScriptWrite
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                : 'bg-indigo-50 border-indigo-200 text-indigo-950'
           }`}>
             <div className="flex items-start gap-3">
-              <div className={`p-2.5 rounded-xl shrink-0 ${hasAppsScriptWrite ? 'bg-emerald-600 text-white' : 'bg-indigo-600 text-white'}`}>
-                {hasAppsScriptWrite ? <FileSpreadsheet className="w-5 h-5" /> : <Code2 className="w-5 h-5" />}
+              <div className={`p-2.5 rounded-xl shrink-0 ${
+                appsScriptOutdated
+                  ? 'bg-amber-500 text-white'
+                  : hasAppsScriptWrite
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-indigo-600 text-white'
+              }`}>
+                {appsScriptOutdated ? (
+                  <AlertTriangle className="w-5 h-5" />
+                ) : hasAppsScriptWrite ? (
+                  <FileSpreadsheet className="w-5 h-5" />
+                ) : (
+                  <Code2 className="w-5 h-5" />
+                )}
               </div>
               <div>
                 <h3 className="text-sm font-black uppercase tracking-wide">
-                  {hasAppsScriptWrite
-                    ? 'Mod Google Sheets + Apps Script Aktif (0 Kuota Firebase)'
-                    : 'Mod Google Sheets + Apps Script — Perlu URL Web App'}
+                  {appsScriptOutdated
+                    ? 'Skrip Google Apps Script Perlu Dikemas Kini (Versi Baharu)'
+                    : hasAppsScriptWrite
+                      ? 'Mod Google Sheets + Apps Script Aktif (0 Kuota Firebase)'
+                      : 'Mod Google Sheets + Apps Script — Perlu URL Web App'}
                 </h3>
                 <p className="text-xs font-medium mt-0.5 opacity-90">
-                  {hasAppsScriptWrite
-                    ? `Semua tindakan guru (lihat, tambah, edit, padam & semakan ibu bapa) berjalan terus di "${sheetConfig?.spreadsheetTitle || 'Google Sheet Sekolah'}" tanpa perlu log masuk Google${sheetLastSyncAt ? ` • Kemas kini terakhir ${sheetLastSyncAt}` : ''}.`
-                    : 'Klik "Urus Google Sheets" untuk menyalin kod Apps Script terkini, Deploy Web App (Anyone), dan tampal URL supaya semua guru boleh guna tanpa Firebase.'}
+                  {appsScriptOutdated
+                    ? 'URL Apps Script yang disimpan masih menggunakan kod lama. Salin kod terkini, tampal ke Code.gs di Google Sheet, kemudian pilih Deploy → Manage deployments → Edit → New version → Deploy.'
+                    : hasAppsScriptWrite
+                      ? `Semua tindakan guru (lihat, tambah, edit, padam & semakan ibu bapa) berjalan terus di "${sheetConfig?.spreadsheetTitle || 'Google Sheet Sekolah'}" tanpa perlu log masuk Google${sheetLastSyncAt ? ` • Kemas kini terakhir ${sheetLastSyncAt}` : ''}.`
+                      : 'Klik "Urus Google Sheets" untuk menyalin kod Apps Script terkini, Deploy Web App (Anyone), dan tampal URL supaya semua guru boleh guna tanpa Firebase.'}
                 </p>
               </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5 shrink-0 w-full lg:w-auto">
+              {appsScriptOutdated && (
+                <button
+                  type="button"
+                  onClick={handleCopyBackupScriptCode}
+                  className="bg-amber-600 hover:bg-amber-700 text-white rounded-xl px-4 py-2.5 flex items-center gap-2 font-black text-xs uppercase tracking-wider shadow-xs transition-all cursor-pointer"
+                >
+                  {copiedBackupScriptCode ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                  <span>{copiedBackupScriptCode ? 'Kod Disalin!' : 'Salin Kod Terkini'}</span>
+                </button>
+              )}
               {hasAppsScriptWrite && (
                 <button
                   type="button"
@@ -3326,16 +3391,19 @@ export default function App() {
                   className="bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl px-4 py-2.5 flex items-center gap-2 font-black text-xs uppercase tracking-wider shadow-xs transition-all cursor-pointer disabled:opacity-60"
                 >
                   <RefreshCw className={`w-4 h-4 ${sheetBusy ? 'animate-spin' : ''}`} />
-                  <span>Muat Semula Sheet</span>
+                  <span>{appsScriptOutdated ? 'Cuba Semula' : 'Muat Semula Sheet'}</span>
                 </button>
               )}
               <button
                 type="button"
-                onClick={() => setShowSheetModal(true)}
+                onClick={() => {
+                  if (appsScriptOutdated) setShowBackupScriptCode(true);
+                  setShowSheetModal(true);
+                }}
                 className="bg-slate-900 hover:bg-slate-800 text-white rounded-xl px-4 py-2.5 flex items-center gap-2 font-black text-xs uppercase tracking-wider shadow-xs transition-all cursor-pointer"
               >
                 <Link2 className="w-4 h-4 text-emerald-400" />
-                <span>{hasAppsScriptWrite ? 'Tetapan & Pautan Guru' : 'Urus Google Sheets'}</span>
+                <span>{appsScriptOutdated ? 'Buka Kod & Panduan' : hasAppsScriptWrite ? 'Tetapan & Pautan Guru' : 'Urus Google Sheets'}</span>
               </button>
             </div>
           </div>
