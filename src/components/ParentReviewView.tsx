@@ -7,6 +7,7 @@ import {
 import {
   SheetConfig,
   ParentSubmission,
+  AppStorageMode,
   generateParentAppsScriptCode,
   PARENT_REVIEW_TAB_NAME
 } from '../lib/googleSheets';
@@ -14,6 +15,9 @@ import {
 interface ParentReviewViewProps {
   sheetConfig: SheetConfig | null;
   hasSheetToken: boolean;
+  storageMode?: AppStorageMode;
+  guruPin?: string;
+  hasAppsScriptWrite?: boolean;
   parentScriptUrl: string;
   onSaveParentScriptUrl: (url: string) => void;
   submissions: ParentSubmission[];
@@ -36,6 +40,9 @@ interface ParentReviewViewProps {
 export default function ParentReviewView({
   sheetConfig,
   hasSheetToken,
+  storageMode = 'firebase',
+  guruPin = '',
+  hasAppsScriptWrite = false,
   parentScriptUrl,
   onSaveParentScriptUrl,
   submissions,
@@ -88,9 +95,13 @@ export default function ParentReviewView({
     return submissions.filter(s => s.statusSemakan === statusFilter);
   }, [submissions, statusFilter]);
 
+  const isSheetsOnly = storageMode === 'sheets_only';
+  const canAccessViaAppsScript = isSheetsOnly && Boolean(hasAppsScriptWrite);
+  const canReadInbox = canAccessViaAppsScript || Boolean(sheetConfig && hasSheetToken);
+
   const appsScriptCode = useMemo(
-    () => generateParentAppsScriptCode(sheetConfig?.spreadsheetId),
-    [sheetConfig?.spreadsheetId]
+    () => generateParentAppsScriptCode(sheetConfig?.spreadsheetId, guruPin),
+    [sheetConfig?.spreadsheetId, guruPin]
   );
 
   const handleSaveUrl = (e: React.FormEvent) => {
@@ -128,7 +139,9 @@ export default function ParentReviewView({
             <span>Semakan Kiriman Ibu Bapa</span>
           </h2>
           <p className="text-slate-500 font-bold text-xs tracking-wider uppercase mt-1">
-            Portal Individu Ibu Bapa (0 Kuota Firebase) • Semak & Sahkan ke Rekod Rasmi Sekolah
+            {isSheetsOnly
+              ? 'Mod Google Sheets + Apps Script (0 Kuota Firebase · Tanpa Log Masuk Guru)'
+              : 'Portal Individu Ibu Bapa (0 Kuota Firebase) • Semak & Sahkan ke Rekod Rasmi Sekolah'}
           </p>
         </div>
 
@@ -280,7 +293,7 @@ export default function ParentReviewView({
             <button
               type="button"
               onClick={onRefresh}
-              disabled={busy || !sheetConfig || !hasSheetToken}
+              disabled={busy || !canReadInbox}
               className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black uppercase tracking-wider transition-all cursor-pointer disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
@@ -289,8 +302,24 @@ export default function ParentReviewView({
           </div>
         </div>
 
-        {/* Status Sambungan Google Sheets */}
-        {!sheetConfig ? (
+        {/* Status Sambungan Google Sheets / Apps Script */}
+        {isSheetsOnly && !hasAppsScriptWrite ? (
+          <div className="p-8 rounded-2xl bg-indigo-50/70 border border-indigo-200 text-center space-y-3">
+            <Code2 className="w-10 h-10 text-indigo-600 mx-auto" />
+            <h4 className="text-sm font-black text-slate-900 uppercase">URL Apps Script Diperlukan</h4>
+            <p className="text-xs text-slate-600 max-w-md mx-auto">
+              Dalam mod <strong>Google Sheets + Apps Script</strong>, guru tidak perlu log masuk Google. Tampal <strong>URL Web App Apps Script</strong> sekolah di kotak atas untuk membaca dan mengesahkan kiriman ibu bapa terus ke Google Sheet.
+            </p>
+            <button
+              type="button"
+              onClick={() => setShowScriptModal(true)}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black uppercase tracking-wider cursor-pointer"
+            >
+              <Code2 className="w-4 h-4" />
+              <span>Lihat Kod & Panduan</span>
+            </button>
+          </div>
+        ) : !canAccessViaAppsScript && !sheetConfig ? (
           <div className="p-8 rounded-2xl bg-slate-50 border border-slate-200 text-center space-y-3">
             <FileSpreadsheet className="w-10 h-10 text-slate-400 mx-auto" />
             <h4 className="text-sm font-black text-slate-800 uppercase">Google Sheets Belum Disambungkan</h4>
@@ -306,12 +335,12 @@ export default function ParentReviewView({
               <span>Sambung Google Sheets</span>
             </button>
           </div>
-        ) : !hasSheetToken ? (
+        ) : !canAccessViaAppsScript && !hasSheetToken ? (
           <div className="p-8 rounded-2xl bg-amber-50/80 border border-amber-200 text-center space-y-3">
             <AlertTriangle className="w-10 h-10 text-amber-500 mx-auto" />
             <h4 className="text-sm font-black text-slate-900 uppercase">Log Masuk Google Diperlukan</h4>
             <p className="text-xs text-amber-900 max-w-md mx-auto">
-              Sila log masuk dengan akaun Google guru untuk membaca kiriman ibu bapa dan mengesahkan rekod ke Google Sheet "{sheetConfig.spreadsheetTitle}".
+              Sila log masuk dengan akaun Google guru untuk membaca kiriman ibu bapa dan mengesahkan rekod ke Google Sheet "{sheetConfig?.spreadsheetTitle || 'Sekolah'}".
             </p>
             <button
               type="button"
@@ -328,7 +357,7 @@ export default function ParentReviewView({
               Tab "{PARENT_REVIEW_TAB_NAME}" Belum Wujud dalam Google Sheet
             </h4>
             <p className="text-xs text-indigo-800 max-w-lg mx-auto">
-              Klik butang di bawah untuk mencipta tab khas "{PARENT_REVIEW_TAB_NAME}" dalam Google Sheet "{sheetConfig.spreadsheetTitle}" dengan tajuk kolum yang lengkap secara automatik.
+              Klik butang di bawah untuk mencipta tab khas "{PARENT_REVIEW_TAB_NAME}" dalam Google Sheet {sheetConfig ? `"${sheetConfig.spreadsheetTitle}"` : 'sekolah'} dengan tajuk kolum yang lengkap secara automatik.
             </p>
             <button
               type="button"
@@ -580,7 +609,7 @@ export default function ParentReviewView({
                     Panduan & Kod Google Apps Script (3 Langkah)
                   </h3>
                   <p className="text-[11px] font-bold text-indigo-700">
-                    Menyokong borang ibu bapa, semakan pantas rekod anak (?action=lookup), &amp; sandaran bacaan guru
+                    Menyokong tambah/edit/padam guru tanpa log masuk Google, peti masuk semakan, borang ibu bapa &amp; semakan rekod anak
                   </p>
                 </div>
               </div>

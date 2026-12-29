@@ -22,11 +22,17 @@ import {
   SheetRecord,
   SheetApiError,
   ParentSubmission,
+  AppStorageMode,
   loadSavedSheetConfig,
   saveSheetConfig,
   buildSheetConfigFromId,
   loadSavedParentScriptUrl,
   saveParentScriptUrl,
+  loadSavedStorageMode,
+  saveStorageMode,
+  loadSavedGuruPin,
+  saveGuruPin,
+  AppsScriptActionError,
   createStudentSpreadsheet,
   inspectSpreadsheet,
   ensureSheetHeaders,
@@ -37,6 +43,13 @@ import {
   updateRecordInSheet,
   deleteRecordFromSheet,
   syncMissingRecordsToSheet,
+  createRecordsViaAppsScript,
+  updateRecordViaAppsScript,
+  deleteRecordViaAppsScript,
+  fetchParentSubmissionsViaAppsScript,
+  ensureParentReviewTabViaAppsScript,
+  updateParentSubmissionStatusViaAppsScript,
+  deleteParentSubmissionViaAppsScript,
   ensureParentReviewTab,
   fetchParentSubmissionsFromSheet,
   updateParentSubmissionStatusInSheet,
@@ -244,6 +257,7 @@ export default function App() {
   const parentEndpointParam = (urlSearchParams?.get('ep') || '').trim();
   const sheetIdParam = (urlSearchParams?.get('sheet') || '').trim();
   const sheetTabParam = (urlSearchParams?.get('tab') || '').trim();
+  const modeParam = (urlSearchParams?.get('mode') || '').trim().toLowerCase();
 
   const [activeView, setActiveView] = useState<'dashboard' | 'kemasukan' | 'senarai' | 'semakan'>('dashboard');
   const [previewParentPortal, setPreviewParentPortal] = useState(false);
@@ -382,6 +396,24 @@ export default function App() {
   const [reviewTabExists, setReviewTabExists] = useState(true);
   const [parentSubmissionsBusy, setParentSubmissionsBusy] = useState(false);
   const [reviewingSubmissionRowIndex, setReviewingSubmissionRowIndex] = useState<number | null>(null);
+  const [reviewingSubmissionId, setReviewingSubmissionId] = useState<string | null>(null);
+
+  // Full Google Sheets + Apps Script Mode States
+  const [storageMode, setStorageMode] = useState<AppStorageMode>(() => {
+    if (modeParam === 'sheets' || modeParam === 'sheets_only') {
+      saveStorageMode('sheets_only');
+      return 'sheets_only';
+    }
+    if (modeParam === 'firebase') {
+      saveStorageMode('firebase');
+      return 'firebase';
+    }
+    return loadSavedStorageMode();
+  });
+  const [guruPin, setGuruPin] = useState<string>(() => loadSavedGuruPin());
+  const [guruPinInput, setGuruPinInput] = useState<string>(() => loadSavedGuruPin());
+  const isSheetsOnly = storageMode === 'sheets_only';
+  const hasAppsScriptWrite = isSheetsOnly && Boolean(parentScriptUrl.trim());
 
   const shareableTeacherLink = useMemo(() => {
     if (typeof window === 'undefined') return '';
@@ -389,6 +421,9 @@ export default function App() {
     const hasScript = Boolean(parentScriptUrl.trim());
     if (!hasSheet && !hasScript) return '';
     const params = new URLSearchParams();
+    if (storageMode === 'sheets_only') {
+      params.set('mode', 'sheets');
+    }
     if (sheetConfig?.spreadsheetId) {
       params.set('sheet', sheetConfig.spreadsheetId);
       if (sheetConfig.sheetTitle) {
@@ -399,15 +434,28 @@ export default function App() {
       params.set('ep', parentScriptUrl.trim());
     }
     return `${window.location.origin}${window.location.pathname}?${params.toString()}`;
-  }, [sheetConfig, parentScriptUrl]);
+  }, [sheetConfig, parentScriptUrl, storageMode]);
 
   const appsScriptBackupCode = useMemo(
-    () => generateParentAppsScriptCode(sheetConfig?.spreadsheetId),
-    [sheetConfig?.spreadsheetId]
+    () => generateParentAppsScriptCode(sheetConfig?.spreadsheetId, guruPin),
+    [sheetConfig?.spreadsheetId, guruPin]
   );
 
   const showNotice = useCallback((type: 'success' | 'error' | 'info', message: string) => {
     setSheetFeedback({ type, message });
+  }, []);
+
+  const formatAppsScriptError = useCallback((err: unknown, fallback: string) => {
+    if (err instanceof AppsScriptActionError) {
+      if (err.code === 'INVALID_PIN') {
+        return 'Kod PIN Guru tidak sah. Sila masukkan Kod PIN Guru yang betul di dalam menu Urus Google Sheets.';
+      }
+      if (err.code === 'OLD_SCRIPT') {
+        return err.message;
+      }
+      return err.message || fallback;
+    }
+    return err instanceof Error ? err.message : fallback;
   }, []);
 
   // Load records from Google Sheets (OAuth primary, Apps Script / Public Sheet cross-computer fallback)
@@ -418,6 +466,40 @@ export default function App() {
   ) => {
     const activeConfig = configOverride ?? sheetConfig;
     const activeScriptUrl = (scriptUrlOverride ?? parentScriptUrl).trim();
+
+    // Dalam Mod Penuh Google Sheets + Apps Script, utamakan bacaan Apps Script (tanpa perlu log masuk Google)
+    if (storageMode === 'sheets_only' && activeScriptUrl) {
+      setSheetBusy(true);
+      try {
+        const res = await fetchRecordsViaAppsScript(activeScriptUrl, activeConfig?.sheetTitle);
+        if (res.config) {
+          setSheetConfig(res.config);
+        }
+        setRekodPajsk(res.records as RecordData[]);
+        try {
+          localStorage.setItem('cached_rekod_pajsk', JSON.stringify(res.records));
+        } catch (e) {
+          console.warn('Could not update cache from Apps Script:', e);
+        }
+        setDataSource('sheets');
+        setSheetReadMode('apps_script');
+        setSheetLastSyncAt(new Date().toLocaleTimeString('ms-MY'));
+        if (!silent) {
+          const title = res.config?.spreadsheetTitle || activeConfig?.spreadsheetTitle || 'Google Sheets';
+          showNotice('success', `Berjaya memuatkan ${res.records.length} rekod murid daripada ${title} (Mod Google Sheets + Apps Script).`);
+        }
+        return true;
+      } catch (err) {
+        console.error('Error reading via Apps Script (sheets_only):', err);
+        if (!silent) {
+          showNotice('error', formatAppsScriptError(err, 'Gagal membaca data daripada Google Apps Script.'));
+        }
+        return false;
+      } finally {
+        setSheetBusy(false);
+      }
+    }
+
     const token = await getAccessToken();
 
     // Laluan 1: Guru sudah log masuk Google & Sheet dipautkan -> guna Google Sheets API terus
@@ -525,7 +607,7 @@ export default function App() {
       showNotice('info', 'Sila sambungkan Google Sheet atau masukkan URL Apps Script sekolah terlebih dahulu.');
     }
     return false;
-  }, [sheetConfig, parentScriptUrl, showNotice]);
+  }, [sheetConfig, parentScriptUrl, storageMode, showNotice, formatAppsScriptError]);
 
   const loadFromGoogleSheetsRef = useRef(loadFromGoogleSheets);
   useEffect(() => {
@@ -600,6 +682,47 @@ export default function App() {
     if (isParentMode) {
       setLoading(false);
       return;
+    }
+
+    // Dalam Mod Penuh Google Sheets + Apps Script, jangan sambung ke Firebase langsung (0 kuota Firebase)
+    if (storageMode === 'sheets_only') {
+      try {
+        const cached = localStorage.getItem('cached_rekod_pajsk');
+        if (cached) {
+          setRekodPajsk(JSON.parse(cached));
+        }
+      } catch (e) {
+        console.warn("Could not load from localStorage cache:", e);
+      }
+      setQuotaWarning(false);
+      setDataSource('sheets');
+      setSheetReadMode(parentEndpointParam || loadSavedParentScriptUrl() ? 'apps_script' : null);
+
+      const savedCfg = loadSavedSheetConfig();
+      const savedScript = parentEndpointParam || loadSavedParentScriptUrl();
+      if (savedScript || savedCfg) {
+        void loadFromGoogleSheetsRef.current(savedCfg, true, savedScript).finally(() => {
+          setLoading(false);
+        });
+      } else {
+        setLoading(false);
+      }
+
+      // Kekalkan pendengar OAuth secara pilihan hanya jika guru mahu guna Segerak Sheet <-> Firebase
+      const unsubscribeAuthOptional = initAuth(
+        (user, token) => {
+          setGoogleUser(user);
+          setHasSheetToken(Boolean(token));
+        },
+        () => {
+          setGoogleUser(null);
+          setHasSheetToken(false);
+        }
+      );
+
+      return () => {
+        unsubscribeAuthOptional();
+      };
     }
 
     const unsubscribeAuth = initAuth(
@@ -702,7 +825,7 @@ export default function App() {
         unsubscribeSnap();
       }
     };
-  }, [isParentMode, parentEndpointParam]);
+  }, [isParentMode, parentEndpointParam, storageMode]);
 
   const availableYears = useMemo(() => {
     const currentYear = new Date().getFullYear();
@@ -887,6 +1010,28 @@ export default function App() {
   }, [filteredData, guruReportSearch, guruReportSort]);
 
   const refreshParentSubmissions = useCallback(async (silent = false) => {
+    if (storageMode === 'sheets_only') {
+      if (!parentScriptUrl.trim()) {
+        if (!silent) showNotice('info', 'Sila masukkan URL Web App Apps Script terlebih dahulu.');
+        return;
+      }
+      setParentSubmissionsBusy(true);
+      try {
+        const res = await fetchParentSubmissionsViaAppsScript(parentScriptUrl);
+        setReviewTabExists(res.exists);
+        setParentSubmissions(res.submissions);
+        if (!silent && res.exists) {
+          showNotice('success', `Berjaya memuatkan ${res.submissions.length} kiriman daripada tab Semakan Ibu Bapa (Apps Script).`);
+        }
+      } catch (err) {
+        console.error('Error fetching parent submissions via Apps Script:', err);
+        showNotice('error', formatAppsScriptError(err, 'Gagal membaca tab Semakan Ibu Bapa melalui Apps Script.'));
+      } finally {
+        setParentSubmissionsBusy(false);
+      }
+      return;
+    }
+
     if (!sheetConfig) {
       if (!silent) showNotice('info', 'Sila sambungkan Google Sheet terlebih dahulu.');
       return;
@@ -917,7 +1062,7 @@ export default function App() {
     } finally {
       setParentSubmissionsBusy(false);
     }
-  }, [sheetConfig, showNotice]);
+  }, [storageMode, parentScriptUrl, sheetConfig, showNotice, formatAppsScriptError]);
 
   const pendingParentCount = useMemo(
     () => parentSubmissions.filter(s => s.statusSemakan === 'MENUNGGU SEMAKAN').length,
@@ -929,9 +1074,10 @@ export default function App() {
     if (view !== 'kemasukan') {
       setEditingId(null);
       setReviewingSubmissionRowIndex(null);
+      setReviewingSubmissionId(null);
       resetFormData();
     }
-    if (view === 'semakan' && sheetConfig && hasSheetToken) {
+    if (view === 'semakan' && ((storageMode === 'sheets_only' && parentScriptUrl.trim()) || (sheetConfig && hasSheetToken))) {
       void refreshParentSubmissions(true);
     }
   };
@@ -1012,13 +1158,13 @@ export default function App() {
     return `${timestamp}_${randomPart}${index !== undefined ? `_${index}` : ''}`;
   };
 
-  // Execute Single Student Save to both Firebase and Google Sheets
+  // Execute Single Student Save (Apps Script only in sheets_only mode; dual-save in firebase mode)
   const executeSingleSave = async () => {
     setSaving(true);
     try {
       const id = editingId || generateValidId();
 
-      const payload = {
+      const baseRecord = {
         nama: formData.nama.trim().toUpperCase(),
         noKp: (formData.noKp || '').trim(),
         aliran: formData.aliran,
@@ -1037,7 +1183,90 @@ export default function App() {
         pencapaian: formData.pencapaian,
         guruPengiring: (formData.guruPengiring || []).map(g => g.trim().toUpperCase()).filter(Boolean),
         tahunKalendar: selectedYear,
-        creatorId: editingId ? (formData.creatorId || 'guru_skauk') : 'guru_skauk',
+        creatorId: editingId ? (formData.creatorId || 'guru_skauk') : 'guru_skauk'
+      };
+
+      // MOD PENUH GOOGLE SHEETS + APPS SCRIPT (0 panggilan Firebase, tanpa log masuk Google)
+      if (storageMode === 'sheets_only') {
+        if (!parentScriptUrl.trim()) {
+          showNotice('error', 'URL Web App Apps Script belum ditetapkan. Buka menu "Urus Google Sheets" untuk menetapkannya.');
+          setShowSheetModal(true);
+          return;
+        }
+        const localItem: RecordData = {
+          id,
+          ...baseRecord,
+          updatedAt: new Date().toLocaleString('ms-MY')
+        };
+
+        if (editingId) {
+          await updateRecordViaAppsScript(parentScriptUrl, localItem, {
+            pin: guruPin,
+            preferredTab: sheetConfig?.sheetTitle
+          });
+        } else {
+          const created = await createRecordsViaAppsScript(parentScriptUrl, [localItem], {
+            pin: guruPin,
+            preferredTab: sheetConfig?.sheetTitle
+          });
+          if (created.config) {
+            setSheetConfig(created.config);
+          }
+        }
+
+        setDataSource('sheets');
+        setSheetReadMode('apps_script');
+        setSheetLastSyncAt(new Date().toLocaleTimeString('ms-MY'));
+
+        setRekodPajsk(prev => {
+          const existingIdx = prev.findIndex(item => item.id === id);
+          let nextList: RecordData[];
+          if (existingIdx >= 0) {
+            const clone = [...prev];
+            clone[existingIdx] = localItem;
+            nextList = clone;
+          } else {
+            nextList = [localItem, ...prev];
+          }
+          try {
+            localStorage.setItem('cached_rekod_pajsk', JSON.stringify(nextList));
+          } catch (e) {
+            console.warn('Cache write error:', e);
+          }
+          return nextList;
+        });
+
+        if (reviewingSubmissionRowIndex !== null) {
+          try {
+            await updateParentSubmissionStatusViaAppsScript(
+              parentScriptUrl,
+              reviewingSubmissionId || '',
+              reviewingSubmissionRowIndex,
+              'DISAHKAN',
+              { pin: guruPin }
+            );
+            await refreshParentSubmissions(true);
+          } catch (reviewErr) {
+            console.warn('Gagal mengemas kini status semakan ibu bapa (Apps Script):', reviewErr);
+          }
+          setReviewingSubmissionRowIndex(null);
+          setReviewingSubmissionId(null);
+        }
+
+        showNotice(
+          'success',
+          editingId
+            ? `Rekod ${localItem.nama} berjaya dikemas kini terus di Google Sheets (0 kuota Firebase).`
+            : `Rekod ${localItem.nama} berjaya disimpan terus ke Google Sheets (0 kuota Firebase).`
+        );
+        resetFormData();
+        setEditingId(null);
+        switchView('senarai');
+        return;
+      }
+
+      const payload = {
+        ...baseRecord,
         updatedAt: serverTimestamp()
       };
 
@@ -1132,6 +1361,7 @@ export default function App() {
           }
         }
         setReviewingSubmissionRowIndex(null);
+        setReviewingSubmissionId(null);
       }
 
       resetFormData();
@@ -1139,7 +1369,12 @@ export default function App() {
       switchView('senarai');
     } catch (error) {
       console.error("Error saving data:", error);
-      showNotice('error', "Terdapat ralat semasa menyimpan data. Sila semak sambungan atau tetapan Google Sheets.");
+      showNotice(
+        'error',
+        storageMode === 'sheets_only'
+          ? formatAppsScriptError(error, 'Gagal menyimpan rekod ke Google Sheets melalui Apps Script.')
+          : 'Terdapat ralat semasa menyimpan data. Sila semak sambungan atau tetapan Google Sheets.'
+      );
     } finally {
       setSaving(false);
     }
@@ -1155,6 +1390,20 @@ export default function App() {
 
     if (formData.jenisTarikh === 'tempoh' && formData.tarikhMula && formData.tarikhTamat && formData.tarikhTamat < formData.tarikhMula) {
       showNotice('error', "Tarikh Tamat tidak boleh lebih awal daripada Tarikh Mula.");
+      return;
+    }
+
+    if (editingId && storageMode === 'sheets_only' && parentScriptUrl.trim()) {
+      setSheetConfirmDialog({
+        title: 'Kemas Kini Data di Google Sheets?',
+        description: `Anda akan mengemas kini rekod "${formData.nama.trim().toUpperCase()}" (${formData.pertandingan.trim().toUpperCase()}) terus di Google Sheets sekolah melalui Apps Script.`,
+        confirmLabel: 'Ya, Kemas Kini Rekod',
+        variant: 'amber',
+        onConfirm: async () => {
+          setSheetConfirmDialog(null);
+          await executeSingleSave();
+        }
+      });
       return;
     }
 
@@ -1282,6 +1531,87 @@ export default function App() {
 
       const guruListBulk = (bulkHeader.guruPengiring || []).map(g => g.trim().toUpperCase()).filter(Boolean);
 
+      // MOD PENUH GOOGLE SHEETS + APPS SCRIPT (1 panggilan batch, 0 panggilan Firebase)
+      if (storageMode === 'sheets_only') {
+        if (!parentScriptUrl.trim()) {
+          showNotice('error', 'URL Web App Apps Script belum ditetapkan. Buka menu "Urus Google Sheets" untuk menetapkannya.');
+          setShowSheetModal(true);
+          return;
+        }
+        const nowStr = new Date().toLocaleString('ms-MY');
+        for (let i = 0; i < validRows.length; i++) {
+          const student = validRows[i];
+          const docId = generateValidId(i + 1);
+          addedRecords.push({
+            id: docId,
+            nama: student.nama.trim().toUpperCase(),
+            noKp: (student.noKp || '').trim(),
+            aliran: student.aliran,
+            kelas: student.kelas,
+            bahagian: bulkHeader.bahagian,
+            pertandingan: bulkHeader.pertandingan.trim().toUpperCase(),
+            jenisTarikh: bulkHeader.jenisTarikh || 'satu_hari',
+            tarikhMula: (bulkHeader.tarikhMula || '').trim(),
+            tarikhTamat: bulkHeader.jenisTarikh === 'tempoh' ? (bulkHeader.tarikhTamat || '').trim() : '',
+            statusPertandingan: bulkHeader.statusPertandingan,
+            suratPengiktirafanNama: (bulkHeader.suratPengiktirafanNama || '').trim(),
+            suratPengiktirafanData: (bulkHeader.suratPengiktirafanData || '').trim(),
+            sijilMuridNama: (bulkHeader.sijilMuridNama || '').trim(),
+            sijilMuridData: (bulkHeader.sijilMuridData || '').trim(),
+            peringkat: bulkHeader.peringkat,
+            pencapaian: student.pencapaian || bulkHeader.defaultPencapaian,
+            guruPengiring: guruListBulk,
+            tahunKalendar: selectedYear,
+            creatorId: 'guru_skauk',
+            updatedAt: nowStr
+          });
+        }
+
+        const created = await createRecordsViaAppsScript(parentScriptUrl, addedRecords, {
+          pin: guruPin,
+          preferredTab: sheetConfig?.sheetTitle
+        });
+        if (created.config) {
+          setSheetConfig(created.config);
+        }
+        setSavingProgress({ current: validRows.length, total: validRows.length });
+        setDataSource('sheets');
+        setSheetReadMode('apps_script');
+        setSheetLastSyncAt(new Date().toLocaleTimeString('ms-MY'));
+
+        setRekodPajsk(prev => {
+          const nextList = [...addedRecords, ...prev];
+          try {
+            localStorage.setItem('cached_rekod_pajsk', JSON.stringify(nextList));
+          } catch (e) {
+            console.warn('Cache write error:', e);
+          }
+          return nextList;
+        });
+
+        const compName = bulkHeader.pertandingan.trim().toUpperCase();
+        showNotice('success', `Berjaya mendaftarkan ${validRows.length} murid (${compName}) terus ke Google Sheets (0 kuota Firebase)!`);
+
+        setBulkRows([
+          { id: '1', nama: '', noKp: '', aliran: bulkHeader.defaultAliran, kelas: bulkHeader.defaultKelas, pencapaian: bulkHeader.defaultPencapaian },
+          { id: '2', nama: '', noKp: '', aliran: bulkHeader.defaultAliran, kelas: bulkHeader.defaultKelas, pencapaian: bulkHeader.defaultPencapaian }
+        ]);
+        setBulkHeader(prev => ({
+          ...prev,
+          pertandingan: '',
+          jenisTarikh: 'satu_hari',
+          tarikhMula: '',
+          tarikhTamat: '',
+          suratPengiktirafanNama: '',
+          suratPengiktirafanData: '',
+          sijilMuridNama: '',
+          sijilMuridData: '',
+          guruPengiring: ['']
+        }));
+        switchView('senarai');
+        return;
+      }
+
       for (let i = 0; i < validRows.length; i++) {
         const student = validRows[i];
         const docId = generateValidId(i + 1);
@@ -1395,7 +1725,12 @@ export default function App() {
       switchView('senarai');
     } catch (error) {
       console.error("Error bulk saving data:", error);
-      showNotice('error', "Terdapat ralat semasa menyimpan rekod pukal. Sila semak sambungan internet anda.");
+      showNotice(
+        'error',
+        storageMode === 'sheets_only'
+          ? formatAppsScriptError(error, 'Gagal menyimpan rekod pukal ke Google Sheets melalui Apps Script.')
+          : 'Terdapat ralat semasa menyimpan rekod pukal. Sila semak sambungan internet anda.'
+      );
     } finally {
       setSaving(false);
       setSavingProgress(null);
@@ -1440,6 +1775,31 @@ export default function App() {
 
   const executeDeleteRekod = async (id: string, alsoDeleteSheet: boolean) => {
     try {
+      if (storageMode === 'sheets_only') {
+        if (!parentScriptUrl.trim()) {
+          showNotice('error', 'URL Web App Apps Script belum ditetapkan.');
+          setShowSheetModal(true);
+          return;
+        }
+        await deleteRecordViaAppsScript(parentScriptUrl, id, {
+          pin: guruPin,
+          preferredTab: sheetConfig?.sheetTitle
+        });
+        setSheetLastSyncAt(new Date().toLocaleTimeString('ms-MY'));
+        setRekodPajsk(prev => {
+          const nextList = prev.filter(r => r.id !== id);
+          try {
+            localStorage.setItem('cached_rekod_pajsk', JSON.stringify(nextList));
+          } catch (e) {
+            console.warn('Cache write error:', e);
+          }
+          return nextList;
+        });
+        setDeleteConfirmId(null);
+        showNotice('success', 'Rekod berjaya dipadam daripada Google Sheets.');
+        return;
+      }
+
       let fbQuotaHit = false;
       try {
         await deleteDoc(doc(db, 'pencapaian', id));
@@ -1486,12 +1846,31 @@ export default function App() {
       }
     } catch (error) {
       console.error("Error deleting data:", error);
-      showNotice('error', "Ralat semasa memadam data.");
+      showNotice(
+        'error',
+        storageMode === 'sheets_only'
+          ? formatAppsScriptError(error, 'Gagal memadam rekod daripada Google Sheets.')
+          : 'Ralat semasa memadam data.'
+      );
     }
   };
 
   const deleteRekod = async (id: string) => {
     const targetItem = rekodPajsk.find(r => r.id === id);
+    if (storageMode === 'sheets_only' && parentScriptUrl.trim() && targetItem) {
+      setSheetConfirmDialog({
+        title: 'Padam Rekod dari Google Sheets?',
+        description: `Tindakan ini akan memadam rekod murid "${targetItem.nama}" (${targetItem.pertandingan}) terus daripada Google Sheets sekolah melalui Apps Script. Tindakan ini tidak boleh diundur.`,
+        confirmLabel: 'Sah Padam Rekod',
+        variant: 'red',
+        onConfirm: async () => {
+          setSheetConfirmDialog(null);
+          await executeDeleteRekod(id, true);
+        }
+      });
+      return;
+    }
+
     if (sheetConfig && hasSheetToken && targetItem) {
       setSheetConfirmDialog({
         title: 'Padam Rekod dari Firebase & Google Sheets?',
@@ -1662,6 +2041,8 @@ export default function App() {
       setDataSource('firebase');
       setSheetReadMode(null);
       setQuotaWarning(false);
+      saveStorageMode('firebase');
+      setStorageMode('firebase');
       showNotice('success', `Paparan dikembalikan ke data rasmi Firebase (${fbData.length} rekod).`);
     } catch (err) {
       handleFirestoreError(err, OperationType.LIST, 'pencapaian');
@@ -2168,6 +2549,36 @@ export default function App() {
     setActiveView('kemasukan');
   };
 
+  // Mod Storan & Kod PIN Guru Handlers
+  const handleChangeStorageMode = (nextMode: AppStorageMode) => {
+    saveStorageMode(nextMode);
+    setStorageMode(nextMode);
+    if (nextMode === 'sheets_only') {
+      setQuotaWarning(false);
+      setDataSource('sheets');
+      if (parentScriptUrl.trim()) {
+        void loadFromGoogleSheets(sheetConfig, false, parentScriptUrl);
+        showNotice('success', 'Mod Penuh Google Sheets + Apps Script diaktifkan (0 kuota Firebase · tanpa perlu log masuk Google).');
+      } else {
+        showNotice('info', 'Mod Google Sheets + Apps Script dipilih. Sila tampal URL Web App Apps Script sekolah di bawah.');
+      }
+    } else {
+      showNotice('info', 'Mod Firebase + Sandaran Google Sheets dipilih. Data boleh disegerakkan semula melalui butang "Sheet → Firebase".');
+    }
+  };
+
+  const handleSaveGuruPin = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const clean = guruPinInput.trim();
+    saveGuruPin(clean);
+    setGuruPin(clean);
+    if (clean) {
+      showNotice('success', 'Kod PIN Guru disimpan pada pelayar ini. Pastikan kod GURU_PIN di Apps Script turut menggunakan PIN yang sama.');
+    } else {
+      showNotice('info', 'Kod PIN Guru dikosongkan.');
+    }
+  };
+
   // Parent Submissions & Backup Script Handlers
   const handleSaveParentScriptUrl = (url: string) => {
     const clean = url.trim();
@@ -2175,7 +2586,7 @@ export default function App() {
     setParentScriptUrl(clean);
     setBackupScriptInput(clean);
     if (clean) {
-      showNotice('success', 'URL Google Apps Script disimpan. Pautan ibu bapa & sandaran bacaan guru kini aktif.');
+      showNotice('success', 'URL Google Apps Script disimpan. Pautan ibu bapa & mod Google Sheets kini aktif.');
     } else {
       showNotice('info', 'URL Google Apps Script telah dikosongkan.');
     }
@@ -2207,6 +2618,26 @@ export default function App() {
   };
 
   const handleEnsureParentReviewTab = async () => {
+    if (storageMode === 'sheets_only') {
+      if (!parentScriptUrl.trim()) {
+        showNotice('info', 'Sila masukkan URL Apps Script terlebih dahulu.');
+        return;
+      }
+      setParentSubmissionsBusy(true);
+      try {
+        await ensureParentReviewTabViaAppsScript(parentScriptUrl, { pin: guruPin });
+        setReviewTabExists(true);
+        await refreshParentSubmissions(true);
+        showNotice('success', 'Tab "Semakan Ibu Bapa" berjaya dicipta melalui Apps Script!');
+      } catch (err) {
+        console.error('Error creating parent review tab via Apps Script:', err);
+        showNotice('error', formatAppsScriptError(err, 'Gagal mencipta tab Semakan Ibu Bapa.'));
+      } finally {
+        setParentSubmissionsBusy(false);
+      }
+      return;
+    }
+
     if (!sheetConfig) return;
     const token = await getAccessToken();
     if (!token) {
@@ -2228,6 +2659,73 @@ export default function App() {
   };
 
   const handleApproveParentSubmission = (sub: ParentSubmission) => {
+    if (storageMode === 'sheets_only') {
+      if (!parentScriptUrl.trim()) {
+        showNotice('info', 'Sila masukkan URL Apps Script terlebih dahulu.');
+        return;
+      }
+      setSheetConfirmDialog({
+        title: 'Sahkan & Terima Kiriman Ibu Bapa?',
+        description: `Rekod murid "${sub.nama}" (${sub.pertandingan}) akan disimpan terus ke tab rekod rasmi Google Sheet melalui Apps Script serta ditandakan DISAHKAN pada tab Semakan Ibu Bapa.`,
+        confirmLabel: 'Ya, Sahkan & Simpan',
+        variant: 'emerald',
+        onConfirm: async () => {
+          setSheetConfirmDialog(null);
+          setParentSubmissionsBusy(true);
+          try {
+            const id = generateValidId();
+            const localItem: RecordData = {
+              id,
+              nama: sub.nama.trim().toUpperCase(),
+              noKp: (sub.noKp || '').trim(),
+              aliran: sub.aliran || 'Tahun 1',
+              kelas: sub.kelas || 'UIAM',
+              bahagian: sub.bahagian || 'Unit Beruniform',
+              pertandingan: sub.pertandingan.trim().toUpperCase(),
+              jenisTarikh: sub.jenisTarikh || 'satu_hari',
+              tarikhMula: (sub.tarikhMula || '').trim(),
+              tarikhTamat: sub.jenisTarikh === 'tempoh' ? (sub.tarikhTamat || '').trim() : '',
+              statusPertandingan: sub.statusPertandingan || 'LUAR KPM (PENGIKTIRAFAN)',
+              suratPengiktirafanNama: (sub.suratPengiktirafanNama || '').trim(),
+              suratPengiktirafanData: (sub.suratPengiktirafanData || '').trim(),
+              sijilMuridNama: (sub.sijilMuridNama || '').trim(),
+              sijilMuridData: (sub.sijilMuridData || '').trim(),
+              peringkat: sub.peringkat || 'Daerah',
+              pencapaian: sub.pencapaian || 'Penyertaan',
+              tahunKalendar: sub.tahunKalendar || selectedYear,
+              creatorId: 'ibubapa_disahkan_guru',
+              updatedAt: new Date().toLocaleString('ms-MY')
+            };
+            await createRecordsViaAppsScript(parentScriptUrl, [localItem], {
+              pin: guruPin,
+              preferredTab: sheetConfig?.sheetTitle
+            });
+            await updateParentSubmissionStatusViaAppsScript(parentScriptUrl, sub.id, sub.rowIndex, 'DISAHKAN', {
+              pin: guruPin
+            });
+            setSheetLastSyncAt(new Date().toLocaleTimeString('ms-MY'));
+            setRekodPajsk(prev => {
+              const nextList = [localItem, ...prev];
+              try {
+                localStorage.setItem('cached_rekod_pajsk', JSON.stringify(nextList));
+              } catch (e) {
+                console.warn('Cache write error:', e);
+              }
+              return nextList;
+            });
+            await refreshParentSubmissions(true);
+            showNotice('success', `Kiriman "${sub.nama}" disahkan dan dimasukkan ke Google Sheet rasmi (0 kuota Firebase)!`);
+          } catch (err) {
+            console.error('Approve parent submission (Apps Script) error:', err);
+            showNotice('error', formatAppsScriptError(err, 'Gagal mengesahkan kiriman ibu bapa.'));
+          } finally {
+            setParentSubmissionsBusy(false);
+          }
+        }
+      });
+      return;
+    }
+
     if (!sheetConfig) return;
     setSheetConfirmDialog({
       title: 'Sahkan & Terima Kiriman Ibu Bapa?',
@@ -2344,12 +2842,48 @@ export default function App() {
     }
     setEditingId(null);
     setReviewingSubmissionRowIndex(sub.rowIndex);
+    setReviewingSubmissionId(sub.id);
     setKemasukanMode('individu');
     setActiveView('kemasukan');
     showNotice('info', `Menyunting kiriman "${sub.nama}" (Baris #${sub.rowIndex}). Tekan "Daftar Murid" untuk menyimpan & menandakan DISAHKAN secara automatik.`);
   };
 
   const handleRejectOrDeleteParentSubmission = (sub: ParentSubmission, action: 'reject' | 'delete') => {
+    if (storageMode === 'sheets_only') {
+      if (!parentScriptUrl.trim()) {
+        showNotice('info', 'Sila masukkan URL Apps Script terlebih dahulu.');
+        return;
+      }
+      setSheetConfirmDialog({
+        title: action === 'delete' ? 'Padam Kiriman dari Tab Semakan Ibu Bapa?' : 'Tandakan Kiriman Sebagai Ditolak?',
+        description: action === 'delete'
+          ? `Baris #${sub.rowIndex} untuk murid "${sub.nama}" (${sub.pertandingan}) akan dipadam terus daripada tab Semakan Ibu Bapa dalam Google Sheets.`
+          : `Status kiriman murid "${sub.nama}" (${sub.pertandingan}) akan ditukar kepada DITOLAK di dalam tab Semakan Ibu Bapa.`,
+        confirmLabel: action === 'delete' ? 'Ya, Padam Baris' : 'Ya, Tolak Kiriman',
+        variant: 'red',
+        onConfirm: async () => {
+          setSheetConfirmDialog(null);
+          setParentSubmissionsBusy(true);
+          try {
+            if (action === 'delete') {
+              await deleteParentSubmissionViaAppsScript(parentScriptUrl, sub.id, sub.rowIndex, { pin: guruPin });
+              showNotice('success', `Baris kiriman "${sub.nama}" dipadam daripada tab Semakan Ibu Bapa.`);
+            } else {
+              await updateParentSubmissionStatusViaAppsScript(parentScriptUrl, sub.id, sub.rowIndex, 'DITOLAK', { pin: guruPin });
+              showNotice('info', `Kiriman "${sub.nama}" ditandakan sebagai DITOLAK.`);
+            }
+            await refreshParentSubmissions(true);
+          } catch (err) {
+            console.error('Reject/Delete parent submission (Apps Script) error:', err);
+            showNotice('error', formatAppsScriptError(err, 'Gagal mengemas kini tab Semakan Ibu Bapa.'));
+          } finally {
+            setParentSubmissionsBusy(false);
+          }
+        }
+      });
+      return;
+    }
+
     if (!sheetConfig) return;
     setSheetConfirmDialog({
       title: action === 'delete' ? 'Padam Kiriman dari Tab Semakan Ibu Bapa?' : 'Tandakan Kiriman Sebagai Ditolak?',
@@ -2533,13 +3067,17 @@ export default function App() {
             type="button"
             onClick={() => setShowSheetModal(true)}
             className={`lg:hidden inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-[10px] font-black uppercase tracking-wider border transition-all cursor-pointer shrink-0 ${
-              sheetConfig && hasSheetToken
+              (isSheetsOnly && hasAppsScriptWrite) || (sheetConfig && hasSheetToken)
                 ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
                 : 'bg-white/10 text-slate-200 border-white/15 hover:bg-white/15'
             }`}
           >
             <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-400" />
-            <span>{sheetConfig && hasSheetToken ? 'Sheets Aktif' : 'Google Sheets'}</span>
+            <span>
+              {isSheetsOnly
+                ? (hasAppsScriptWrite ? 'Sheets Aktif' : 'Tetap Skrip')
+                : (sheetConfig && hasSheetToken ? 'Sheets Aktif' : 'Google Sheets')}
+            </span>
           </button>
         </div>
 
@@ -2613,16 +3151,24 @@ export default function App() {
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <FileSpreadsheet className="w-4 h-4 text-emerald-400 shrink-0" />
-              <span className="text-[11px] font-black uppercase tracking-wider text-white">Google Sheets</span>
+              <span className="text-[11px] font-black uppercase tracking-wider text-white">
+                {isSheetsOnly ? 'Sheets + Script' : 'Google Sheets'}
+              </span>
             </div>
             <span className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider ${
-              sheetConfig && hasSheetToken
-                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                : sheetConfig
-                  ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
-                  : 'bg-slate-700 text-slate-300'
+              isSheetsOnly
+                ? (hasAppsScriptWrite
+                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                    : 'bg-amber-500/20 text-amber-300 border border-amber-500/30')
+                : sheetConfig && hasSheetToken
+                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                  : sheetConfig
+                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                    : 'bg-slate-700 text-slate-300'
             }`}>
-              {sheetConfig && hasSheetToken ? 'Aktif' : sheetConfig ? 'Perlu Log Masuk' : 'Belum Sambung'}
+              {isSheetsOnly
+                ? (hasAppsScriptWrite ? 'Aktif (0 Kuota)' : 'Perlu URL')
+                : (sheetConfig && hasSheetToken ? 'Aktif' : sheetConfig ? 'Perlu Log Masuk' : 'Belum Sambung')}
             </span>
           </div>
 
@@ -2637,7 +3183,13 @@ export default function App() {
             </div>
           )}
 
-          {!hasSheetToken && (
+          {isSheetsOnly ? (
+            <p className="text-[10px] text-emerald-200/90 leading-relaxed">
+              {hasAppsScriptWrite
+                ? `Guru boleh tambah, edit & padam tanpa log masuk Google.${guruPin ? ' Dilindungi Kod PIN.' : ''}`
+                : 'Tampal URL Web App Apps Script dalam menu Urus Google Sheets.'}
+            </p>
+          ) : !hasSheetToken && (
             <button
               type="button"
               onClick={handleGoogleSignIn}
@@ -2664,11 +3216,11 @@ export default function App() {
             className="w-full py-2 px-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 text-[11px] font-black uppercase tracking-wider transition-all cursor-pointer flex items-center justify-center gap-1.5"
           >
             <Link2 className="w-3.5 h-3.5" />
-            <span>{sheetConfig ? 'Urus Google Sheets' : 'Sambung Google Sheets'}</span>
+            <span>{sheetConfig || isSheetsOnly ? 'Urus Google Sheets' : 'Sambung Google Sheets'}</span>
           </button>
         </div>
 
-        {quotaWarning && (
+        {!isSheetsOnly && quotaWarning && (
           <div className="hidden lg:block mb-4 p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl text-amber-300 text-[10px] leading-relaxed">
             <span className="font-bold uppercase block mb-1">Had Kuota Firebase Dicapai:</span>
             {dataSource === 'sheets'
@@ -2679,7 +3231,9 @@ export default function App() {
         
         <div className="hidden lg:flex mt-auto pt-4 border-t border-white/10 text-[10px] text-slate-500 font-bold uppercase tracking-widest text-center flex-col items-center gap-1.5">
           <span>
-            {dataSource === 'sheets' ? (
+            {isSheetsOnly ? (
+              <>Mod Sheets + Apps Script <span className="text-emerald-400">●</span></>
+            ) : dataSource === 'sheets' ? (
               <>Sumber: Google Sheets <span className="text-emerald-400">●</span></>
             ) : dataSource === 'cache' ? (
               <>Sumber: Cache Tempatan <span className="text-amber-400">●</span></>
@@ -2738,8 +3292,54 @@ export default function App() {
           </div>
         )}
 
-        {/* Firebase Quota Exceeded / Google Sheets Fallback Alert Banner */}
-        {(quotaWarning || dataSource === 'sheets') && (
+        {/* Mod Google Sheets + Apps Script / Firebase Quota Fallback Banner */}
+        {isSheetsOnly ? (
+          <div className={`max-w-7xl mx-auto mb-6 p-4 sm:p-5 rounded-[24px] border flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4 shadow-sm ${
+            hasAppsScriptWrite
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+              : 'bg-indigo-50 border-indigo-200 text-indigo-950'
+          }`}>
+            <div className="flex items-start gap-3">
+              <div className={`p-2.5 rounded-xl shrink-0 ${hasAppsScriptWrite ? 'bg-emerald-600 text-white' : 'bg-indigo-600 text-white'}`}>
+                {hasAppsScriptWrite ? <FileSpreadsheet className="w-5 h-5" /> : <Code2 className="w-5 h-5" />}
+              </div>
+              <div>
+                <h3 className="text-sm font-black uppercase tracking-wide">
+                  {hasAppsScriptWrite
+                    ? 'Mod Google Sheets + Apps Script Aktif (0 Kuota Firebase)'
+                    : 'Mod Google Sheets + Apps Script — Perlu URL Web App'}
+                </h3>
+                <p className="text-xs font-medium mt-0.5 opacity-90">
+                  {hasAppsScriptWrite
+                    ? `Semua tindakan guru (lihat, tambah, edit, padam & semakan ibu bapa) berjalan terus di "${sheetConfig?.spreadsheetTitle || 'Google Sheet Sekolah'}" tanpa perlu log masuk Google${sheetLastSyncAt ? ` • Kemas kini terakhir ${sheetLastSyncAt}` : ''}.`
+                    : 'Klik "Urus Google Sheets" untuk menyalin kod Apps Script terkini, Deploy Web App (Anyone), dan tampal URL supaya semua guru boleh guna tanpa Firebase.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0 w-full lg:w-auto">
+              {hasAppsScriptWrite && (
+                <button
+                  type="button"
+                  onClick={() => loadFromGoogleSheets()}
+                  disabled={sheetBusy}
+                  className="bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl px-4 py-2.5 flex items-center gap-2 font-black text-xs uppercase tracking-wider shadow-xs transition-all cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-4 h-4 ${sheetBusy ? 'animate-spin' : ''}`} />
+                  <span>Muat Semula Sheet</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowSheetModal(true)}
+                className="bg-slate-900 hover:bg-slate-800 text-white rounded-xl px-4 py-2.5 flex items-center gap-2 font-black text-xs uppercase tracking-wider shadow-xs transition-all cursor-pointer"
+              >
+                <Link2 className="w-4 h-4 text-emerald-400" />
+                <span>{hasAppsScriptWrite ? 'Tetapan & Pautan Guru' : 'Urus Google Sheets'}</span>
+              </button>
+            </div>
+          </div>
+        ) : (quotaWarning || dataSource === 'sheets') && (
           <div className={`max-w-7xl mx-auto mb-6 p-4 sm:p-5 rounded-[24px] border flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4 shadow-sm ${
             quotaWarning
               ? 'bg-amber-50 border-amber-300 text-amber-950'
@@ -2757,13 +3357,13 @@ export default function App() {
                 </h3>
                 <p className="text-xs font-medium mt-0.5 opacity-90">
                   {quotaWarning && dataSource === 'sheets' && sheetReadMode === 'apps_script'
-                    ? `Semua rekod murid (${rekodPajsk.length} rekod) dipaparkan automatik daripada "${sheetConfig?.spreadsheetTitle || 'Google Sheet Sekolah'}" melalui Apps Script (Mod Bacaan Merentas Komputer). Log masuk Google hanya diperlukan jika mahu menambah atau mengedit rekod.`
+                    ? `Semua rekod murid (${rekodPajsk.length} rekod) dipaparkan automatik daripada "${sheetConfig?.spreadsheetTitle || 'Google Sheet Sekolah'}" melalui Apps Script. Aktifkan "Mod Penuh Google Sheets + Apps Script" di Urus Google Sheets supaya guru boleh tambah/edit tanpa log masuk Google.`
                     : quotaWarning && dataSource === 'sheets' && sheetConfig
                       ? `Semua rekod murid (${rekodPajsk.length} rekod) sedang dipaparkan daripada Google Sheet "${sheetConfig.spreadsheetTitle}". Kemasukan data baharu tetap disimpan ke Google Sheets.`
                       : quotaWarning && (sheetConfig || parentScriptUrl) && !hasSheetToken
-                        ? `Sambungan sandaran sekolah dikesan${sheetConfig ? ` ("${sheetConfig.spreadsheetTitle}")` : ''}. Klik "Muat Dari Sandaran" atau log masuk Google untuk memaparkan & mengedit data terkini.`
+                        ? `Sambungan sandaran sekolah dikesan${sheetConfig ? ` ("${sheetConfig.spreadsheetTitle}")` : ''}. Klik "Muat Dari Sandaran" atau aktifkan Mod Google Sheets + Apps Script.`
                         : quotaWarning && !sheetConfig && !parentScriptUrl
-                          ? 'Firebase melebihi had harian. Buka Tetapan Google Sheets untuk pautkan Google Sheet atau tampal URL Apps Script sekolah supaya rekod dapat dilihat di komputer ini.'
+                          ? 'Firebase melebihi had harian. Buka Tetapan Google Sheets untuk aktifkan Mod Google Sheets + Apps Script supaya semua guru dapat lihat & simpan data tanpa kuota Firebase.'
                           : `Paparan kini disegerakkan dengan Google Sheet "${sheetConfig?.spreadsheetTitle || 'Sekolah'}"${sheetLastSyncAt ? ` (Dikemas kini ${sheetLastSyncAt})` : ''}.`}
                 </p>
               </div>
@@ -2792,32 +3392,14 @@ export default function App() {
                   <span>{dataSource === 'sheets' ? 'Muat Semula Sheet' : 'Muat Dari Sandaran'}</span>
                 </button>
               )}
-              {!hasSheetToken && (
-                <button
-                  type="button"
-                  onClick={handleGoogleSignIn}
-                  disabled={isLoggingInGoogle}
-                  className="bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 rounded-xl px-4 py-2.5 flex items-center gap-2 font-bold text-xs shadow-xs transition-all cursor-pointer"
-                >
-                  <svg className="w-4 h-4 shrink-0" viewBox="0 0 48 48" aria-hidden="true">
-                    <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
-                    <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
-                    <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
-                    <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
-                  </svg>
-                  <span>{dataSource === 'sheets' ? 'Log Masuk (Untuk Edit)' : 'Sign in with Google'}</span>
-                </button>
-              )}
-              {(!sheetConfig || !parentScriptUrl) && (
-                <button
-                  type="button"
-                  onClick={() => setShowSheetModal(true)}
-                  className="bg-slate-900 hover:bg-slate-800 text-white rounded-xl px-4 py-2.5 flex items-center gap-2 font-black text-xs uppercase tracking-wider shadow-xs transition-all cursor-pointer"
-                >
-                  <Link2 className="w-4 h-4 text-emerald-400" />
-                  <span>{sheetConfig ? 'Tetapan Sandaran' : 'Sambung Google Sheet'}</span>
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => setShowSheetModal(true)}
+                className="bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 rounded-xl px-4 py-2.5 flex items-center gap-2 font-black text-xs uppercase tracking-wider shadow-xs transition-all cursor-pointer"
+              >
+                <Link2 className="w-4 h-4 text-emerald-600" />
+                <span>Urus Google Sheets</span>
+              </button>
             </div>
           </div>
         )}
@@ -5505,6 +6087,9 @@ export default function App() {
           <ParentReviewView
             sheetConfig={sheetConfig}
             hasSheetToken={hasSheetToken}
+            storageMode={storageMode}
+            guruPin={guruPin}
+            hasAppsScriptWrite={hasAppsScriptWrite}
             parentScriptUrl={parentScriptUrl}
             onSaveParentScriptUrl={handleSaveParentScriptUrl}
             submissions={parentSubmissions}
@@ -5545,7 +6130,9 @@ export default function App() {
                     Sandaran & Integrasi Google Sheets
                   </h3>
                   <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider mt-0.5">
-                    Simpanan Berganda Firebase + Google Sheets
+                    {isSheetsOnly
+                      ? 'Mod Penuh Google Sheets + Apps Script (0 Kuota Firebase)'
+                      : 'Simpanan Berganda Firebase + Google Sheets'}
                   </p>
                 </div>
               </div>
@@ -5559,6 +6146,55 @@ export default function App() {
             </div>
 
             <div className="p-6 sm:p-8 space-y-6">
+              {/* Mod Storan Selector */}
+              <div className="p-5 rounded-2xl bg-slate-900 text-white space-y-3">
+                <div>
+                  <span className="text-[10px] font-black uppercase tracking-widest text-amber-400 block">
+                    Mod Storan Utama Sistem
+                  </span>
+                  <h4 className="text-sm font-black mt-0.5">
+                    Pilih cara sistem menyimpan &amp; membaca rekod sekolah
+                  </h4>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => handleChangeStorageMode('sheets_only')}
+                    className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
+                      isSheetsOnly
+                        ? 'bg-emerald-500/20 border-emerald-400 text-white ring-1 ring-emerald-400/50'
+                        : 'bg-white/5 border-white/15 text-slate-300 hover:bg-white/10'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-black uppercase">Google Sheets + Apps Script</span>
+                      {isSheetsOnly && <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />}
+                    </div>
+                    <p className="text-[11px] text-slate-300 mt-1 leading-snug">
+                      0 kuota Firebase • Semua guru boleh guna tanpa log masuk Google.
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleChangeStorageMode('firebase')}
+                    className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
+                      !isSheetsOnly
+                        ? 'bg-amber-500/20 border-amber-400 text-white ring-1 ring-amber-400/50'
+                        : 'bg-white/5 border-white/15 text-slate-300 hover:bg-white/10'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-black uppercase">Firebase + Sandaran Sheet</span>
+                      {!isSheetsOnly && <CheckCircle2 className="w-4 h-4 text-amber-400 shrink-0" />}
+                    </div>
+                    <p className="text-[11px] text-slate-300 mt-1 leading-snug">
+                      Simpanan masa nyata Firebase &amp; salinan automatik ke Google Sheets.
+                    </p>
+                  </button>
+                </div>
+              </div>
+
               {/* Step 1: Google Sign-In Status */}
               <div className="p-5 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -5736,10 +6372,12 @@ export default function App() {
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div>
                     <span className="text-[10px] font-black uppercase tracking-widest text-indigo-700 block">
-                      Langkah 3 • Sandaran Merentas Komputer (Semua Guru)
+                      Langkah 3 • Google Apps Script &amp; Pautan Guru (Tanpa Log Masuk Google)
                     </span>
                     <h4 className="text-sm font-black text-slate-900 mt-0.5">
-                      Paparan Automatik Apabila Kuota Firebase Penuh
+                      {isSheetsOnly
+                        ? 'Enjin Utama Sistem (Lihat, Tambah, Edit, Padam & Portal Ibu Bapa)'
+                        : 'Paparan Automatik Apabila Kuota Firebase Penuh'}
                     </h4>
                   </div>
                   <button
@@ -5753,7 +6391,7 @@ export default function App() {
                 </div>
 
                 <p className="text-xs text-slate-600 font-medium leading-relaxed">
-                  Masukkan <strong>URL Web App Google Apps Script</strong> sekolah (skrip yang sama seperti Portal Ibu Bapa). Apabila kuota Firebase penuh, guru di komputer lain dapat terus melihat semua rekod daripada Google Sheet secara automatik tanpa perlu paut Sheet atau log masuk Google satu persatu.
+                  Masukkan <strong>URL Web App Google Apps Script</strong> sekolah (deploy sebagai <strong>Execute as: Me</strong> &amp; <strong>Who has access: Anyone</strong>). Dalam mod <strong>Google Sheets + Apps Script</strong>, guru tidak perlu log masuk Google untuk memasukkan, mengedit, memadam atau menyemak data murid.
                 </p>
 
                 <form onSubmit={handleSaveAndLoadBackupScript} className="flex flex-col sm:flex-row gap-2">
@@ -5771,6 +6409,36 @@ export default function App() {
                   >
                     {sheetBusy ? 'Memuatkan...' : 'Simpan & Muat Data'}
                   </button>
+                </form>
+
+                {/* Kod PIN Guru (Pilihan) */}
+                <form onSubmit={handleSaveGuruPin} className="p-3.5 rounded-xl bg-white border border-indigo-200/80 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-[10px] font-black uppercase tracking-wider text-indigo-800">
+                      Kod PIN Guru (Pilihan Keselamatan)
+                    </label>
+                    {guruPin && (
+                      <span className="text-[10px] font-black text-emerald-700 uppercase">PIN Aktif</span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-500 leading-snug">
+                    Tetapkan PIN yang sama dengan pemboleh ubah <code>GURU_PIN</code> di dalam skrip Apps Script untuk mengawal tindakan tambah/edit/padam guru. Ibu bapa tetap tidak perlukan PIN.
+                  </p>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="password"
+                      placeholder="Biarkan kosong jika tidak menggunakan PIN"
+                      value={guruPinInput}
+                      onChange={(e) => setGuruPinInput(e.target.value)}
+                      className="flex-1 px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold outline-none focus:border-indigo-500 focus:bg-white"
+                    />
+                    <button
+                      type="submit"
+                      className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-black uppercase tracking-wider transition-all cursor-pointer shrink-0"
+                    >
+                      Simpan PIN
+                    </button>
+                  </div>
                 </form>
 
                 {shareableTeacherLink && (
@@ -5818,8 +6486,10 @@ export default function App() {
               </div>
 
               <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 leading-relaxed">
-                <strong className="uppercase text-[10px] tracking-wider block mb-1">Bagaimana Sandaran Ini Berfungsi?</strong>
-                Setiap kali rekod baharu dimasukkan (Individu atau Pukal), sistem akan menyimpan ke <strong>Firebase</strong> dan menambah baris ke <strong>Google Sheets</strong> secara serentak. Sekiranya Firebase mencapai had kuota harian, kongsikan <strong>Pautan Khas Guru</strong> di atas atau tetapkan <strong>URL Apps Script</strong> supaya semua guru di komputer lain tetap dapat melihat rekod murid secara automatik.
+                <strong className="uppercase text-[10px] tracking-wider block mb-1">Nota Penggunaan &amp; Kembali ke Firebase:</strong>
+                {isSheetsOnly
+                  ? 'Dalam mod Google Sheets + Apps Script, semua rekod disimpan terus di Google Sheets (0 kuota Firebase) dan guru tidak perlu log masuk Google. Jika ingin kembali menggunakan Firebase pada masa akan datang, tukar mod di atas dan klik butang "Sheet → Firebase" untuk menyalin semua rekod tanpa duplikasi.'
+                  : 'Setiap kali rekod baharu dimasukkan (Individu atau Pukal), sistem akan menyimpan ke Firebase dan menambah baris ke Google Sheets secara serentak. Anda juga boleh bertukar ke Mod Google Sheets + Apps Script di bahagian atas bila-bila masa untuk mengelakkan had kuota Firebase.'}
               </div>
             </div>
           </div>

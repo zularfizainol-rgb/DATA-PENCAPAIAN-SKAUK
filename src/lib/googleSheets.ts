@@ -1226,6 +1226,282 @@ export async function submitParentEntryToAppsScript(
 }
 
 // =========================================================================
+// MOD PENUH GOOGLE SHEETS + APPS SCRIPT (0 KUOTA FIREBASE · TANPA LOG MASUK GURU)
+// =========================================================================
+
+export type AppStorageMode = 'firebase' | 'sheets_only';
+
+const STORAGE_MODE_KEY = 'skauk_storage_mode';
+const GURU_PIN_STORAGE_KEY = 'skauk_apps_script_guru_pin';
+
+export function loadSavedStorageMode(): AppStorageMode {
+  try {
+    const val = localStorage.getItem(STORAGE_MODE_KEY);
+    return val === 'sheets_only' ? 'sheets_only' : 'firebase';
+  } catch {
+    return 'firebase';
+  }
+}
+
+export function saveStorageMode(mode: AppStorageMode): void {
+  try {
+    localStorage.setItem(STORAGE_MODE_KEY, mode);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadSavedGuruPin(): string {
+  try {
+    return localStorage.getItem(GURU_PIN_STORAGE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveGuruPin(pin: string): void {
+  try {
+    const clean = pin.trim();
+    if (!clean) {
+      localStorage.removeItem(GURU_PIN_STORAGE_KEY);
+    } else {
+      localStorage.setItem(GURU_PIN_STORAGE_KEY, clean);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export class AppsScriptActionError extends Error {
+  code?: string;
+  constructor(message: string, code?: string) {
+    super(message);
+    this.name = 'AppsScriptActionError';
+    this.code = code;
+  }
+}
+
+async function postTeacherActionToAppsScript<T extends { ok?: boolean; error?: string; code?: string }>(
+  appsScriptUrl: string,
+  payload: Record<string, unknown>
+): Promise<T> {
+  const cleanUrl = appsScriptUrl.trim();
+  if (!cleanUrl) {
+    throw new AppsScriptActionError('URL Google Apps Script belum ditetapkan.', 'NO_URL');
+  }
+
+  const res = await fetch(cleanUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'text/plain;charset=utf-8'
+    },
+    body: JSON.stringify(payload)
+  });
+
+  if (!res.ok) {
+    throw new AppsScriptActionError(`Pelayan Apps Script memulangkan ralat (${res.status}).`);
+  }
+
+  const text = await res.text();
+  let json: T;
+  try {
+    json = JSON.parse(text) as T;
+  } catch {
+    throw new AppsScriptActionError(
+      'Respons Apps Script bukan JSON sah. Pastikan skrip telah dikemas kini dan di-deploy sebagai Web App (Who has access: Anyone).'
+    );
+  }
+
+  if (!json.ok) {
+    throw new AppsScriptActionError(json.error || 'Tindakan Apps Script gagal.', json.code);
+  }
+
+  return json;
+}
+
+export async function createRecordsViaAppsScript(
+  appsScriptUrl: string,
+  records: SheetRecord[],
+  options?: { pin?: string; preferredTab?: string }
+): Promise<{ addedCount: number; startRow: number; endRow: number; config?: SheetConfig }> {
+  const json = await postTeacherActionToAppsScript<{
+    ok: boolean;
+    error?: string;
+    code?: string;
+    addedCount?: number;
+    startRow?: number;
+    endRow?: number;
+    config?: SheetConfig;
+  }>(appsScriptUrl, {
+    action: 'create_records',
+    pin: options?.pin || '',
+    tab: options?.preferredTab || '',
+    records: records.map(r => ({
+      ...r,
+      updatedAt: typeof r.updatedAt === 'string' ? r.updatedAt : ''
+    }))
+  });
+
+  if (typeof json.addedCount !== 'number') {
+    throw new AppsScriptActionError(
+      'Skrip Apps Script masih versi lama (belum menyokong simpanan rekod guru). Sila salin kod terkini di Urus Google Sheets dan Deploy versi baharu.',
+      'OLD_SCRIPT'
+    );
+  }
+
+  if (json.config?.spreadsheetId) {
+    saveSheetConfig(json.config);
+  }
+
+  return {
+    addedCount: json.addedCount,
+    startRow: json.startRow || 0,
+    endRow: json.endRow || 0,
+    config: json.config
+  };
+}
+
+export async function updateRecordViaAppsScript(
+  appsScriptUrl: string,
+  record: SheetRecord,
+  options?: { pin?: string; preferredTab?: string }
+): Promise<{ mode: 'updated' | 'appended'; rowIndex?: number }> {
+  const json = await postTeacherActionToAppsScript<{
+    ok: boolean;
+    error?: string;
+    code?: string;
+    mode?: 'updated' | 'appended';
+    rowIndex?: number;
+  }>(appsScriptUrl, {
+    action: 'update_record',
+    pin: options?.pin || '',
+    tab: options?.preferredTab || '',
+    record: {
+      ...record,
+      updatedAt: typeof record.updatedAt === 'string' ? record.updatedAt : ''
+    }
+  });
+
+  if (!json.mode) {
+    throw new AppsScriptActionError(
+      'Skrip Apps Script masih versi lama (belum menyokong kemas kini rekod). Sila salin kod terkini dan Deploy versi baharu.',
+      'OLD_SCRIPT'
+    );
+  }
+
+  return { mode: json.mode, rowIndex: json.rowIndex };
+}
+
+export async function deleteRecordViaAppsScript(
+  appsScriptUrl: string,
+  recordId: string,
+  options?: { pin?: string; preferredTab?: string }
+): Promise<boolean> {
+  const json = await postTeacherActionToAppsScript<{
+    ok: boolean;
+    error?: string;
+    code?: string;
+    deleted?: boolean;
+  }>(appsScriptUrl, {
+    action: 'delete_record',
+    pin: options?.pin || '',
+    tab: options?.preferredTab || '',
+    id: recordId
+  });
+
+  if (typeof json.deleted !== 'boolean') {
+    throw new AppsScriptActionError(
+      'Skrip Apps Script masih versi lama (belum menyokong padam rekod). Sila salin kod terkini dan Deploy versi baharu.',
+      'OLD_SCRIPT'
+    );
+  }
+
+  return json.deleted;
+}
+
+export async function fetchParentSubmissionsViaAppsScript(
+  appsScriptUrl: string
+): Promise<{ exists: boolean; submissions: ParentSubmission[] }> {
+  const cleanUrl = appsScriptUrl.trim();
+  if (!cleanUrl) {
+    throw new AppsScriptActionError('URL Google Apps Script belum ditetapkan.', 'NO_URL');
+  }
+  const separator = cleanUrl.includes('?') ? '&' : '?';
+  const res = await fetch(`${cleanUrl}${separator}action=submissions`, {
+    method: 'GET',
+    redirect: 'follow'
+  });
+  if (!res.ok) {
+    throw new AppsScriptActionError(`Pelayan Apps Script memulangkan ralat (${res.status}).`);
+  }
+  const text = await res.text();
+  let json: {
+    ok?: boolean;
+    error?: string;
+    exists?: boolean;
+    submissions?: ParentSubmission[];
+  };
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new AppsScriptActionError('Respons Apps Script bukan JSON sah.');
+  }
+  if (!json.ok) {
+    throw new AppsScriptActionError(json.error || 'Gagal membaca kiriman ibu bapa daripada Apps Script.');
+  }
+  if (!Array.isArray(json.submissions)) {
+    throw new AppsScriptActionError(
+      'Skrip Apps Script masih versi lama (belum menyokong peti masuk semakan ibu bapa). Sila salin kod terkini dan Deploy versi baharu.',
+      'OLD_SCRIPT'
+    );
+  }
+  return {
+    exists: Boolean(json.exists),
+    submissions: json.submissions
+  };
+}
+
+export async function ensureParentReviewTabViaAppsScript(
+  appsScriptUrl: string,
+  options?: { pin?: string }
+): Promise<void> {
+  await postTeacherActionToAppsScript(appsScriptUrl, {
+    action: 'ensure_review_tab',
+    pin: options?.pin || ''
+  });
+}
+
+export async function updateParentSubmissionStatusViaAppsScript(
+  appsScriptUrl: string,
+  submissionId: string,
+  rowIndex: number,
+  statusSemakan: 'DISAHKAN' | 'DITOLAK' | 'MENUNGGU SEMAKAN',
+  options?: { pin?: string }
+): Promise<void> {
+  await postTeacherActionToAppsScript(appsScriptUrl, {
+    action: 'review_status',
+    pin: options?.pin || '',
+    id: submissionId,
+    rowIndex,
+    statusSemakan
+  });
+}
+
+export async function deleteParentSubmissionViaAppsScript(
+  appsScriptUrl: string,
+  submissionId: string,
+  rowIndex: number,
+  options?: { pin?: string }
+): Promise<void> {
+  await postTeacherActionToAppsScript(appsScriptUrl, {
+    action: 'review_delete',
+    pin: options?.pin || '',
+    id: submissionId,
+    rowIndex
+  });
+}
+
+// =========================================================================
 // SEMAKAN REKOD ANAK OLEH IBU BAPA (0 KUOTA FIREBASE VIA APPS SCRIPT)
 // =========================================================================
 
@@ -1417,20 +1693,181 @@ export async function lookupStudentRecordsForParents(
   }
 }
 
-export function generateParentAppsScriptCode(spreadsheetId?: string): string {
+export function generateParentAppsScriptCode(spreadsheetId?: string, guruPin = ''): string {
   const targetIdLine = spreadsheetId
     ? `var SPREADSHEET_ID = '${spreadsheetId}';`
     : `var SPREADSHEET_ID = SpreadsheetApp.getActiveSpreadsheet().getId();`;
+  const escapedPin = guruPin.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 
   return `// =========================================================================
-// SKRIP RASMI PAJSK SKAUK (PORTAL IBU BAPA + SANDARAN BACAAN GURU MERENTAS KOMPUTER)
-// 1. doPost: Simpan kiriman ibu bapa ke Tab "Semakan Ibu Bapa" & lampiran ke Google Drive
-// 2. doGet (?action=lookup&q=...): Semakan pantas & peribadi rekod seorang anak oleh ibu bapa
-// 3. doGet (?action=records): Membekalkan rekod murid kepada semua guru apabila Firebase mencapai had kuota
+// SKRIP RASMI PAJSK SKAUK (MOD PENUH GOOGLE SHEETS + APPS SCRIPT · 0 KUOTA FIREBASE)
+// - Guru: Tambah (Individu/Pukal), Edit, Padam, & Semak Ibu Bapa TANPA log masuk Google
+// - Ibu Bapa: Hantar pencapaian baharu & semak rekod anak (?action=lookup&q=...)
 // =========================================================================
 ${targetIdLine}
+var TAB_REKOD_DEFAULT = 'Rekod Murid';
 var TAB_SEMAKAN = 'Semakan Ibu Bapa';
 var NAMA_FOLDER_DRIVE = 'SURAT PENGIKTIRAFAN KPM - PAJSK SKAUK';
+// Tetapkan Kod PIN Guru di bawah jika mahu mengawal tindakan tambah/edit/padam guru (biarkan '' jika tidak perlu PIN)
+var GURU_PIN = '${escapedPin}';
+var CHUNK_SIZE = 45000;
+var MAX_CHUNKS = 11;
+
+var HEADER_REKOD = [
+  'ID Rekod', 'Nama Murid', 'No. KP / MyKid', 'Aliran', 'Kelas', 'Bahagian',
+  'Pertandingan / Aktiviti', 'Status Pertandingan', 'Peringkat', 'Pencapaian',
+  'Tahun Kalendar', 'Dikemas Kini', 'Creator ID', 'Tarikh Aktiviti',
+  'Surat Pengiktirafan (Nama Fail)', 'Surat Pengiktirafan (Lampiran)'
+];
+
+var HEADER_SEMAKAN = [
+  'ID Kiriman', 'Tarikh Hantar', 'Status Semakan', 'Nama Murid',
+  'No. KP / MyKid', 'Aliran', 'Kelas', 'Bahagian',
+  'Pertandingan / Aktiviti', 'Tarikh Aktiviti', 'Status Pertandingan',
+  'Peringkat', 'Pencapaian', 'Tahun Kalendar', 'Nama Penjaga & Tel',
+  'Surat Pengiktirafan (Nama Fail)', 'Surat Pengiktirafan (Pautan / Data)',
+  'Sijil Pencapaian / Penyertaan (Nama Fail)', 'Sijil Pencapaian / Penyertaan (Pautan / Data)'
+];
+
+function jsonResp_(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function sahkanPinGuru_(inputPin) {
+  if (!GURU_PIN) return true;
+  return String(inputPin || '').trim() === String(GURU_PIN).trim();
+}
+
+function dapatkanTabRekod_(ss, requestedTab) {
+  var tabName = requestedTab ? String(requestedTab).trim() : '';
+  var sheet = tabName ? ss.getSheetByName(tabName) : null;
+  if (!sheet) sheet = ss.getSheetByName(TAB_REKOD_DEFAULT);
+  if (!sheet) {
+    var allSheets = ss.getSheets();
+    for (var i = 0; i < allSheets.length; i++) {
+      if (allSheets[i].getName() !== TAB_SEMAKAN) {
+        sheet = allSheets[i];
+        break;
+      }
+    }
+  }
+  if (!sheet) {
+    sheet = ss.insertSheet(TAB_REKOD_DEFAULT);
+  }
+  if (sheet.getLastRow() === 0) {
+    sheet.getRange(1, 1, 1, HEADER_REKOD.length).setValues([HEADER_REKOD]);
+    sheet.getRange(1, 27, 1, 3).setValues([[
+      'Guru Pengiring / Pembimbing / Jurulatih',
+      'Sijil Pencapaian / Penyertaan (Nama Fail)',
+      'Sijil Pencapaian / Penyertaan (Lampiran)'
+    ]]);
+    sheet.setFrozenRows(1);
+  }
+  if (sheet.getMaxColumns() < 40) {
+    sheet.insertColumnsAfter(sheet.getMaxColumns(), 40 - sheet.getMaxColumns());
+  }
+  return sheet;
+}
+
+function dapatkanTabSemakan_(ss, createIfMissing) {
+  var sheet = ss.getSheetByName(TAB_SEMAKAN);
+  if (!sheet && createIfMissing) {
+    sheet = ss.insertSheet(TAB_SEMAKAN);
+    sheet.appendRow(HEADER_SEMAKAN);
+    sheet.setFrozenRows(1);
+  } else if (sheet && sheet.getLastColumn() < 19) {
+    sheet.getRange(1, 18, 1, 2).setValues([[
+      'Sijil Pencapaian / Penyertaan (Nama Fail)',
+      'Sijil Pencapaian / Penyertaan (Pautan / Data)'
+    ]]);
+  }
+  return sheet;
+}
+
+function binaBarisRekod_(r) {
+  var nowStr = Utilities.formatDate(new Date(), 'Asia/Kuala_Lumpur', 'dd/MM/yyyy HH:mm');
+  var tarikhMula = String(r.tarikhMula || '').trim();
+  var tarikhTamat = String(r.tarikhTamat || '').trim();
+  var tarikhStr = '-';
+  if (tarikhMula) {
+    tarikhStr = (r.jenisTarikh === 'tempoh' && tarikhTamat && tarikhTamat !== tarikhMula)
+      ? tarikhMula + ' hingga ' + tarikhTamat
+      : tarikhMula;
+  }
+
+  var suratData = String(r.suratPengiktirafanData || '').trim();
+  var suratChunks = [];
+  for (var i = 0; i < MAX_CHUNKS; i++) {
+    var start = i * CHUNK_SIZE;
+    suratChunks.push(start < suratData.length ? suratData.slice(start, start + CHUNK_SIZE) : '');
+  }
+
+  var sijilData = String(r.sijilMuridData || '').trim();
+  var sijilChunks = [];
+  for (var j = 0; j < MAX_CHUNKS; j++) {
+    var sStart = j * CHUNK_SIZE;
+    sijilChunks.push(sStart < sijilData.length ? sijilData.slice(sStart, sStart + CHUNK_SIZE) : '');
+  }
+
+  var guruArr = [];
+  if (Array.isArray(r.guruPengiring)) {
+    for (var g = 0; g < r.guruPengiring.length; g++) {
+      var cleanG = String(r.guruPengiring[g] || '').trim().toUpperCase();
+      if (cleanG) guruArr.push(cleanG);
+    }
+  }
+
+  var row = [
+    String(r.id || '').trim() || ('rec_' + Utilities.getUuid().slice(0, 10)),
+    String(r.nama || '').trim().toUpperCase(),
+    String(r.noKp || '').trim(),
+    String(r.aliran || 'Tahun 1').trim(),
+    String(r.kelas || 'UIAM').trim(),
+    String(r.bahagian || 'Unit Beruniform').trim(),
+    String(r.pertandingan || '').trim().toUpperCase(),
+    String(r.statusPertandingan || 'KPM').trim(),
+    String(r.peringkat || 'Daerah').trim(),
+    String(r.pencapaian || 'Penyertaan').trim(),
+    String(r.tahunKalendar || new Date().getFullYear()).trim(),
+    nowStr,
+    String(r.creatorId || 'guru_skauk').trim(),
+    tarikhStr,
+    String(r.suratPengiktirafanNama || '').trim()
+  ];
+  row = row.concat(suratChunks);
+  row.push(guruArr.join(', '));
+  row.push(String(r.sijilMuridNama || '').trim());
+  row = row.concat(sijilChunks);
+  return row;
+}
+
+function cariBarisMengikutId_(sheet, targetId) {
+  var idStr = String(targetId || '').trim();
+  if (!idStr) return -1;
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 2) return -1;
+  var vals = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+  for (var i = 0; i < vals.length; i++) {
+    if (String(vals[i][0] || '').trim() === idStr) {
+      return i + 2;
+    }
+  }
+  return -1;
+}
+
+function cariBarisTerakhirTerisi_(sheet) {
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 2) return 1;
+  var vals = sheet.getRange(1, 1, lastRow, 2).getValues();
+  for (var i = vals.length - 1; i >= 1; i--) {
+    if (String(vals[i][0] || '').trim() || String(vals[i][1] || '').trim()) {
+      return i + 1;
+    }
+  }
+  return 1;
+}
 
 function simpanFailKeDrive_(folder, namaMurid, awalan, fileName, fileMimeType, fileBase64) {
   if (!fileBase64 || !fileMimeType) return '';
@@ -1475,34 +1912,122 @@ function parseTarikhAktiviti_(rawVal) {
 }
 
 function doPost(e) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
   try {
     var raw = e && e.postData && e.postData.contents ? e.postData.contents : '{}';
     var data = JSON.parse(raw);
-
+    var action = String(data.action || 'submit_parent').trim();
     var ss = SpreadsheetApp.openById(SPREADSHEET_ID);
-    var sheet = ss.getSheetByName(TAB_SEMAKAN);
-    if (!sheet) {
-      sheet = ss.insertSheet(TAB_SEMAKAN);
-      sheet.appendRow([
-        'ID Kiriman', 'Tarikh Hantar', 'Status Semakan', 'Nama Murid',
-        'No. KP / MyKid', 'Aliran', 'Kelas', 'Bahagian',
-        'Pertandingan / Aktiviti', 'Tarikh Aktiviti', 'Status Pertandingan',
-        'Peringkat', 'Pencapaian', 'Tahun Kalendar', 'Nama Penjaga & Tel',
-        'Surat Pengiktirafan (Nama Fail)', 'Surat Pengiktirafan (Pautan / Data)',
-        'Sijil Pencapaian / Penyertaan (Nama Fail)', 'Sijil Pencapaian / Penyertaan (Pautan / Data)'
-      ]);
-      sheet.setFrozenRows(1);
-    } else if (sheet.getLastColumn() < 19) {
-      sheet.getRange(1, 18, 1, 2).setValues([[
-        'Sijil Pencapaian / Penyertaan (Nama Fail)',
-        'Sijil Pencapaian / Penyertaan (Pautan / Data)'
-      ]]);
+
+    // ---- TINDAKAN GURU (DILINDUNGI GURU_PIN JIKA DITETAPKAN) ----
+    if (action !== 'submit_parent') {
+      if (!sahkanPinGuru_(data.pin)) {
+        return jsonResp_({
+          ok: false,
+          code: 'INVALID_PIN',
+          error: 'Kod PIN Guru tidak sah. Sila masukkan Kod PIN Guru yang betul di Urus Google Sheets.'
+        });
+      }
+
+      if (action === 'create_records') {
+        var recs = Array.isArray(data.records) ? data.records : [];
+        if (recs.length === 0) {
+          return jsonResp_({ ok: true, addedCount: 0, startRow: 0, endRow: 0 });
+        }
+        var targetSheet = dapatkanTabRekod_(ss, data.tab);
+        var lastUsed = cariBarisTerakhirTerisi_(targetSheet);
+        var startRow = lastUsed + 1;
+        var rows = [];
+        for (var i = 0; i < recs.length; i++) {
+          rows.push(binaBarisRekod_(recs[i]));
+        }
+        var endRow = startRow + rows.length - 1;
+        if (targetSheet.getMaxRows() < endRow + 5) {
+          targetSheet.insertRowsAfter(targetSheet.getMaxRows(), (endRow + 20) - targetSheet.getMaxRows());
+        }
+        targetSheet.getRange(startRow, 1, rows.length, 39).setValues(rows);
+        return jsonResp_({
+          ok: true,
+          addedCount: rows.length,
+          startRow: startRow,
+          endRow: endRow,
+          config: {
+            spreadsheetId: ss.getId(),
+            spreadsheetTitle: ss.getName(),
+            sheetTitle: targetSheet.getName(),
+            sheetId: targetSheet.getSheetId(),
+            spreadsheetUrl: ss.getUrl()
+          }
+        });
+      }
+
+      if (action === 'update_record') {
+        var rec = data.record || {};
+        var uSheet = dapatkanTabRekod_(ss, data.tab);
+        var rowData = binaBarisRekod_(rec);
+        var foundRow = cariBarisMengikutId_(uSheet, rec.id);
+        if (foundRow > 0) {
+          uSheet.getRange(foundRow, 1, 1, 39).setValues([rowData]);
+          return jsonResp_({ ok: true, mode: 'updated', rowIndex: foundRow });
+        } else {
+          var nextRow = cariBarisTerakhirTerisi_(uSheet) + 1;
+          if (uSheet.getMaxRows() < nextRow + 5) {
+            uSheet.insertRowsAfter(uSheet.getMaxRows(), (nextRow + 20) - uSheet.getMaxRows());
+          }
+          uSheet.getRange(nextRow, 1, 1, 39).setValues([rowData]);
+          return jsonResp_({ ok: true, mode: 'appended', rowIndex: nextRow });
+        }
+      }
+
+      if (action === 'delete_record') {
+        var dSheet = dapatkanTabRekod_(ss, data.tab);
+        var delRow = cariBarisMengikutId_(dSheet, data.id);
+        if (delRow > 0) {
+          dSheet.deleteRow(delRow);
+          return jsonResp_({ ok: true, deleted: true, rowIndex: delRow });
+        }
+        return jsonResp_({ ok: true, deleted: false });
+      }
+
+      if (action === 'ensure_review_tab') {
+        dapatkanTabSemakan_(ss, true);
+        return jsonResp_({ ok: true });
+      }
+
+      if (action === 'review_status') {
+        var sSheet = dapatkanTabSemakan_(ss, false);
+        if (!sSheet) return jsonResp_({ ok: false, error: 'Tab Semakan Ibu Bapa belum wujud.' });
+        var targetSubRow = cariBarisMengikutId_(sSheet, data.id);
+        if (targetSubRow < 0 && data.rowIndex >= 2) targetSubRow = Number(data.rowIndex);
+        if (targetSubRow < 2 || targetSubRow > sSheet.getLastRow()) {
+          return jsonResp_({ ok: false, error: 'Baris kiriman ibu bapa tidak ditemui.' });
+        }
+        sSheet.getRange(targetSubRow, 3).setValue(String(data.statusSemakan || 'MENUNGGU SEMAKAN'));
+        return jsonResp_({ ok: true, rowIndex: targetSubRow });
+      }
+
+      if (action === 'review_delete') {
+        var delSubSheet = dapatkanTabSemakan_(ss, false);
+        if (!delSubSheet) return jsonResp_({ ok: false, error: 'Tab Semakan Ibu Bapa belum wujud.' });
+        var delSubRow = cariBarisMengikutId_(delSubSheet, data.id);
+        if (delSubRow < 0 && data.rowIndex >= 2) delSubRow = Number(data.rowIndex);
+        if (delSubRow < 2 || delSubRow > delSubSheet.getLastRow()) {
+          return jsonResp_({ ok: false, error: 'Baris kiriman ibu bapa tidak ditemui.' });
+        }
+        delSubSheet.deleteRow(delSubRow);
+        return jsonResp_({ ok: true, deleted: true });
+      }
+
+      return jsonResp_({ ok: false, error: 'Tindakan tidak dikenali: ' + action });
     }
 
+    // ---- KIRIMAN BORANG IBU BAPA (TIDAK PERLU PIN) ----
+    var sheet = dapatkanTabSemakan_(ss, true);
     var fileUrl = '';
     var sijilUrl = '';
-    var fileName = (data.fileName || '').toString().trim();
-    var sijilFileName = (data.sijilFileName || '').toString().trim();
+    var fileName = String(data.fileName || '').trim();
+    var sijilFileName = String(data.sijilFileName || '').trim();
 
     if ((data.fileBase64 && data.fileMimeType) || (data.sijilFileBase64 && data.sijilFileMimeType)) {
       var folders = DriveApp.getFoldersByName(NAMA_FOLDER_DRIVE);
@@ -1524,17 +2049,17 @@ function doPost(e) {
       idKiriman,
       tarikhHantar,
       'MENUNGGU SEMAKAN',
-      (data.nama || '').toString().toUpperCase(),
-      (data.noKp || '').toString(),
+      String(data.nama || '').toUpperCase(),
+      String(data.noKp || ''),
       data.aliran || 'Tahun 1',
       data.kelas || 'UIAM',
       data.bahagian || 'Unit Beruniform',
-      (data.pertandingan || '').toString().toUpperCase(),
+      String(data.pertandingan || '').toUpperCase(),
       tarikhAktiviti,
       data.statusPertandingan || 'KPM',
       data.peringkat || 'Daerah',
       data.pencapaian || 'Penyertaan',
-      data.tahunKalendar || new Date().getFullYear().toString(),
+      data.tahunKalendar || String(new Date().getFullYear()),
       data.penjagaInfo || '',
       fileName,
       fileUrl,
@@ -1542,13 +2067,11 @@ function doPost(e) {
       sijilUrl
     ]);
 
-    return ContentService
-      .createTextOutput(JSON.stringify({ ok: true, id: idKiriman, fileUrl: fileUrl, sijilUrl: sijilUrl }))
-      .setMimeType(ContentService.MimeType.JSON);
+    return jsonResp_({ ok: true, id: idKiriman, fileUrl: fileUrl, sijilUrl: sijilUrl });
   } catch (err) {
-    return ContentService
-      .createTextOutput(JSON.stringify({ ok: false, error: err.toString() }))
-      .setMimeType(ContentService.MimeType.JSON);
+    return jsonResp_({ ok: false, error: err.toString() });
+  } finally {
+    lock.releaseLock();
   }
 }
 
@@ -1586,20 +2109,62 @@ function sepadanCarianMurid_(nama, noKp, rawQuery) {
 function doGet(e) {
   try {
     var action = (e && e.parameter && e.parameter.action) ? String(e.parameter.action).trim() : '';
-    if (action !== 'records' && action !== 'lookup') {
-      return ContentService
-        .createTextOutput(JSON.stringify({ ok: true, message: 'Portal Ibu Bapa & Sandaran Bacaan PAJSK SKAUK Aktif' }))
-        .setMimeType(ContentService.MimeType.JSON);
+    if (action !== 'records' && action !== 'lookup' && action !== 'submissions') {
+      return jsonResp_({ ok: true, message: 'Portal Rasmi PAJSK SKAUK (Google Sheets + Apps Script) Aktif' });
+    }
+
+    var ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+
+    if (action === 'submissions') {
+      var reviewSheet = dapatkanTabSemakan_(ss, false);
+      if (!reviewSheet) {
+        return jsonResp_({ ok: true, exists: false, submissions: [] });
+      }
+      var subs = [];
+      var sLastRow = reviewSheet.getLastRow();
+      if (sLastRow >= 2) {
+        var sLastCol = Math.min(Math.max(reviewSheet.getLastColumn(), 15), 19);
+        var sVals = reviewSheet.getRange(2, 1, sLastRow - 1, sLastCol).getValues();
+        for (var si = 0; si < sVals.length; si++) {
+          var sr = sVals[si];
+          var subNama = String(sr[3] || '').trim();
+          var subPertandingan = String(sr[8] || '').trim();
+          if (!subNama && !subPertandingan) continue;
+          var sParsedDate = parseTarikhAktiviti_(sr[9]);
+          subs.push({
+            id: String(sr[0] || '').trim() || ('parent_row_' + (si + 2)),
+            rowIndex: si + 2,
+            tarikhHantar: formatSelTarikh_(sr[1]),
+            statusSemakan: String(sr[2] || '').trim().toUpperCase() || 'MENUNGGU SEMAKAN',
+            nama: subNama.toUpperCase(),
+            noKp: String(sr[4] || '').trim(),
+            aliran: String(sr[5] || '').trim() || 'Tahun 1',
+            kelas: String(sr[6] || '').trim() || 'UIAM',
+            bahagian: String(sr[7] || '').trim() || 'Unit Beruniform',
+            pertandingan: subPertandingan.toUpperCase(),
+            jenisTarikh: sParsedDate.jenisTarikh,
+            tarikhMula: sParsedDate.tarikhMula,
+            tarikhTamat: sParsedDate.tarikhTamat,
+            statusPertandingan: String(sr[10] || '').trim() || 'KPM',
+            peringkat: String(sr[11] || '').trim() || 'Daerah',
+            pencapaian: String(sr[12] || '').trim() || 'Penyertaan',
+            tahunKalendar: String(sr[13] || '').trim() || String(new Date().getFullYear()),
+            penjagaInfo: String(sr[14] || '').trim(),
+            suratPengiktirafanNama: sr.length > 15 ? String(sr[15] || '').trim() : '',
+            suratPengiktirafanData: sr.length > 16 ? String(sr[16] || '').trim() : '',
+            sijilMuridNama: sr.length > 17 ? String(sr[17] || '').trim() : '',
+            sijilMuridData: sr.length > 18 ? String(sr[18] || '').trim() : ''
+          });
+        }
+        subs.reverse();
+      }
+      return jsonResp_({ ok: true, exists: true, submissions: subs });
     }
 
     var lookupQuery = (e && e.parameter && e.parameter.q) ? String(e.parameter.q).trim() : '';
     if (action === 'lookup' && !lookupQuery) {
-      return ContentService
-        .createTextOutput(JSON.stringify({ ok: false, error: 'Sila masukkan No. KP / MyKid atau Nama Penuh murid.' }))
-        .setMimeType(ContentService.MimeType.JSON);
+      return jsonResp_({ ok: false, error: 'Sila masukkan No. KP / MyKid atau Nama Penuh murid.' });
     }
-
-    var ss = SpreadsheetApp.openById(SPREADSHEET_ID);
     var requestedTab = (e && e.parameter && e.parameter.tab) ? String(e.parameter.tab).trim() : '';
     var targetSheet = requestedTab ? ss.getSheetByName(requestedTab) : null;
     if (!targetSheet) {
