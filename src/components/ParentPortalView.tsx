@@ -1,9 +1,10 @@
 import React, { useState } from 'react';
 import {
   Trophy, Users, Calendar, Upload, Eye, FileCheck2, Paperclip,
-  Send, Loader2, CheckCircle2, AlertTriangle, ArrowLeft, PlusCircle, Phone, UserCheck
+  Send, Loader2, CheckCircle2, AlertTriangle, ArrowLeft, PlusCircle, Phone, UserCheck, Search
 } from 'lucide-react';
-import { submitParentEntryToAppsScript } from '../lib/googleSheets';
+import { SheetRecord, submitParentEntryToAppsScript } from '../lib/googleSheets';
+import ParentStudentLookup from './ParentStudentLookup';
 
 interface ParentPortalViewProps {
   appsScriptUrl: string;
@@ -16,6 +17,9 @@ interface ParentPortalViewProps {
   senaraiAliran: string[];
   senaraiStatusPertandingan: string[];
   normalizeStatus: (status?: string) => 'KPM' | 'LUAR KPM (PENGIKTIRAFAN)' | 'LUAR KPM';
+  formatTarikhPaparan: (jenisTarikh?: string, tarikhMula?: string, tarikhTamat?: string) => string;
+  initialTab?: 'semak' | 'hantar';
+  previewLocalRecords?: SheetRecord[];
   onPreviewSurat: (info: { nama: string; data: string; pertandingan?: string; murid?: string }) => void;
   onExitPreview?: () => void;
 }
@@ -67,9 +71,16 @@ export default function ParentPortalView({
   senaraiAliran,
   senaraiStatusPertandingan,
   normalizeStatus,
+  formatTarikhPaparan,
+  initialTab = 'hantar',
+  previewLocalRecords,
   onPreviewSurat,
   onExitPreview
 }: ParentPortalViewProps) {
+  const [activeTab, setActiveTab] = useState<'semak' | 'hantar'>(initialTab);
+  React.useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
   const [submitting, setSubmitting] = useState(false);
   const [fileBusyTarget, setFileBusyTarget] = useState<'surat' | 'sijil' | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -241,19 +252,19 @@ export default function ParentPortalView({
   };
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] text-slate-900 font-sans pb-16">
-      {/* Top School Header */}
-      <header className="bg-slate-900 text-white shadow-lg">
-        <div className="max-w-3xl mx-auto px-4 sm:px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+    <div className="min-h-screen bg-[#F4F7FB] text-slate-900 font-parent pb-16 print:bg-white print:pb-0">
+      {/* Top School Header (hidden when printing student report) */}
+      <header className="no-print bg-slate-900 text-white shadow-md">
+        <div className={`${activeTab === 'semak' ? 'max-w-5xl' : 'max-w-3xl'} mx-auto px-4 sm:px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-all`}>
           <div className="flex items-center gap-3">
-            <img src="https://i.postimg.cc/x1yzrs3k/IMG-20220901-WA0001(1).jpg" className="w-10 h-10 object-contain bg-white rounded-lg p-0.5 shadow-sm" alt="Logo SKAU" />
-            <img src="https://i.postimg.cc/bYsF95Q0/IMG-20220901-WA0002(1).jpg" className="w-10 h-10 object-contain bg-white rounded-lg p-0.5 shadow-sm" alt="Logo TS25" />
+            <img src="https://i.postimg.cc/x1yzrs3k/IMG-20220901-WA0001(1).jpg" className="w-10 h-10 object-contain bg-white rounded-lg p-0.5 shadow-sm" alt="Logo SKAU" referrerPolicy="no-referrer" />
+            <img src="https://i.postimg.cc/bYsF95Q0/IMG-20220901-WA0002(1).jpg" className="w-10 h-10 object-contain bg-white rounded-lg p-0.5 shadow-sm" alt="Logo TS25" referrerPolicy="no-referrer" />
             <div>
-              <h1 className="text-sm sm:text-base font-black tracking-tight italic uppercase leading-tight">
-                PORTAL PENCAPAIAN MURID <span className="text-amber-500">SKAUK</span>
+              <h1 className="text-sm sm:text-base font-extrabold tracking-tight leading-tight">
+                Portal Ibu Bapa <span className="text-amber-400">SKAUK</span>
               </h1>
-              <p className="text-[10px] font-bold text-slate-300 uppercase tracking-widest mt-0.5">
-                Kemasukan Khas Ibu Bapa / Penjaga (Individu) • Sesi {selectedYear}
+              <p className="text-xs font-medium text-slate-300 mt-0.5">
+                Semakan Rekod &amp; Pencapaian Kokurikulum · Sesi {selectedYear}
               </p>
             </div>
           </div>
@@ -262,7 +273,7 @@ export default function ParentPortalView({
             <button
               type="button"
               onClick={onExitPreview}
-              className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-900 text-xs font-black uppercase tracking-wider cursor-pointer transition-all"
+              className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-900 text-xs font-bold cursor-pointer transition-colors whitespace-nowrap shrink-0"
             >
               <ArrowLeft className="w-4 h-4" />
               <span>Kembali ke Mod Guru</span>
@@ -271,7 +282,49 @@ export default function ParentPortalView({
         </div>
       </header>
 
-      <main className="max-w-3xl mx-auto px-4 sm:px-6 pt-6 sm:pt-8">
+      <main className={`${activeTab === 'semak' ? 'max-w-5xl' : 'max-w-3xl'} mx-auto px-4 sm:px-6 pt-6 sm:pt-7 print:max-w-none print:p-0`}>
+        {/* Clean 2-tab mode switcher (hidden when printing) */}
+        <div className="no-print mb-6 flex justify-center sm:justify-start">
+          <div className="inline-flex items-center gap-1 p-1.5 bg-white border border-slate-200 rounded-2xl shadow-xs">
+            <button
+              type="button"
+              onClick={() => setActiveTab('semak')}
+              className={`inline-flex items-center gap-2 px-4 sm:px-5 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                activeTab === 'semak'
+                  ? 'bg-sky-600 text-white shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+              }`}
+            >
+              <Search className="w-4 h-4" />
+              <span>Semak Rekod Anak</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('hantar')}
+              className={`inline-flex items-center gap-2 px-4 sm:px-5 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                activeTab === 'hantar'
+                  ? 'bg-amber-500 text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+              }`}
+            >
+              <Send className="w-4 h-4" />
+              <span>Hantar Pencapaian</span>
+            </button>
+          </div>
+        </div>
+
+        {activeTab === 'semak' ? (
+          <ParentStudentLookup
+            appsScriptUrl={appsScriptUrl}
+            selectedYear={selectedYear}
+            previewLocalRecords={previewLocalRecords}
+            normalizeStatus={normalizeStatus}
+            formatTarikhPaparan={formatTarikhPaparan}
+            onPreviewSurat={onPreviewSurat}
+            onSwitchToSubmit={() => setActiveTab('hantar')}
+          />
+        ) : (
+        <>
         {!appsScriptUrl.trim() && (
           <div className="mb-6 p-4 rounded-2xl bg-amber-50 border border-amber-300 text-amber-950 flex items-start gap-3 text-xs font-bold">
             <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
@@ -766,6 +819,8 @@ export default function ParentPortalView({
               </button>
             </form>
           </div>
+        )}
+        </>
         )}
       </main>
     </div>

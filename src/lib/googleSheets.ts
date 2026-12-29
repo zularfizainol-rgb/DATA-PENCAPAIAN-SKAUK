@@ -1225,6 +1225,198 @@ export async function submitParentEntryToAppsScript(
   };
 }
 
+// =========================================================================
+// SEMAKAN REKOD ANAK OLEH IBU BAPA (0 KUOTA FIREBASE VIA APPS SCRIPT)
+// =========================================================================
+
+export interface ParentLookupSubmission {
+  id: string;
+  nama: string;
+  noKp: string;
+  aliran: string;
+  kelas: string;
+  bahagian: string;
+  pertandingan: string;
+  jenisTarikh?: 'satu_hari' | 'tempoh' | string;
+  tarikhMula?: string;
+  tarikhTamat?: string;
+  statusPertandingan: string;
+  peringkat: string;
+  pencapaian: string;
+  tahunKalendar: string;
+  tarikhHantar?: string;
+  statusSemakan: string;
+  suratPengiktirafanNama?: string;
+  suratPengiktirafanData?: string;
+  sijilMuridNama?: string;
+  sijilMuridData?: string;
+}
+
+export interface ParentLookupResult {
+  source: 'apps_script_lookup' | 'apps_script_records' | 'preview_local';
+  records: SheetRecord[];
+  pendingSubmissions: ParentLookupSubmission[];
+  fetchedAt: string;
+}
+
+function normalizeIcDigits(value?: string): string {
+  return (value || '').replace(/\D/g, '');
+}
+
+function normalizeNameForMatch(value?: string): string {
+  return (value || '').toUpperCase().replace(/[^A-Z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function matchesStudentLookupQuery(item: { nama?: string; noKp?: string }, rawQuery: string): boolean {
+  const cleanDigits = normalizeIcDigits(rawQuery);
+  const hasLetters = /[a-zA-Z]/.test(rawQuery);
+
+  if (!hasLetters && cleanDigits.length >= 6) {
+    const itemDigits = normalizeIcDigits(item.noKp);
+    return Boolean(itemDigits) && itemDigits === cleanDigits;
+  }
+
+  const normQuery = normalizeNameForMatch(rawQuery);
+  if (normQuery.length < 3) return false;
+  const normName = normalizeNameForMatch(item.nama);
+  if (!normName) return false;
+  if (normName === normQuery || normName.includes(normQuery)) return true;
+
+  const queryTokens = normQuery.split(' ').filter(t => t.length >= 2);
+  if (queryTokens.length >= 2) {
+    return queryTokens.every(token => normName.includes(token));
+  }
+  return false;
+}
+
+function mapRawLookupRecord(r: Partial<SheetRecord>, idx: number, prefix: string): SheetRecord {
+  return {
+    id: (r.id || '').trim() || `${prefix}_${idx + 1}`,
+    nama: (r.nama || '').trim().toUpperCase(),
+    noKp: (r.noKp || '').trim(),
+    aliran: (r.aliran || '').trim() || 'Tahun 1',
+    kelas: (r.kelas || '').trim() || 'UIAM',
+    bahagian: (r.bahagian || '').trim() || 'Unit Beruniform',
+    pertandingan: (r.pertandingan || '').trim().toUpperCase(),
+    statusPertandingan: (r.statusPertandingan || '').trim() || 'KPM',
+    peringkat: (r.peringkat || '').trim() || 'Daerah',
+    pencapaian: (r.pencapaian || '').trim() || 'Penyertaan',
+    tahunKalendar: (r.tahunKalendar || '').trim() || new Date().getFullYear().toString(),
+    jenisTarikh: r.jenisTarikh === 'tempoh' ? 'tempoh' : 'satu_hari',
+    tarikhMula: (r.tarikhMula || '').trim(),
+    tarikhTamat: (r.tarikhTamat || '').trim(),
+    suratPengiktirafanNama: (r.suratPengiktirafanNama || '').trim(),
+    suratPengiktirafanData: (r.suratPengiktirafanData || '').trim(),
+    sijilMuridNama: (r.sijilMuridNama || '').trim(),
+    sijilMuridData: (r.sijilMuridData || '').trim(),
+    guruPengiring: Array.isArray(r.guruPengiring)
+      ? r.guruPengiring.map(g => String(g).trim().toUpperCase()).filter(Boolean)
+      : [],
+    updatedAt: r.updatedAt || '',
+    creatorId: (r.creatorId || '').trim() || 'guru_skauk'
+  };
+}
+
+/**
+ * Look up a single child's participation records for parents.
+ * Prefers server-side Apps Script `action=lookup` for privacy and speed,
+ * gracefully falling back to `action=records` (if script is previous version)
+ * or local preview records (in teacher preview mode).
+ */
+export async function lookupStudentRecordsForParents(
+  appsScriptUrl: string,
+  rawQuery: string,
+  options?: {
+    previewLocalRecords?: SheetRecord[];
+    preferredTab?: string;
+  }
+): Promise<ParentLookupResult> {
+  const query = rawQuery.trim();
+  const cleanUrl = appsScriptUrl.trim();
+  const nowStr = new Date().toLocaleString('ms-MY');
+
+  // If teacher preview has loaded local records and no Apps Script URL is set
+  if (!cleanUrl && options?.previewLocalRecords) {
+    const matched = options.previewLocalRecords.filter(r => matchesStudentLookupQuery(r, query));
+    return {
+      source: 'preview_local',
+      records: matched,
+      pendingSubmissions: [],
+      fetchedAt: nowStr
+    };
+  }
+
+  if (!cleanUrl) {
+    throw new Error('Pautan Apps Script sekolah belum ditetapkan. Sila minta pautan rasmi daripada guru penyelaras PAJSK.');
+  }
+
+  // 1) Try fast server-side filtered lookup
+  const separator = cleanUrl.includes('?') ? '&' : '?';
+  const tabParam = options?.preferredTab ? `&tab=${encodeURIComponent(options.preferredTab)}` : '';
+  const lookupUrl = `${cleanUrl}${separator}action=lookup&q=${encodeURIComponent(query)}${tabParam}`;
+
+  let serverError: Error | null = null;
+  try {
+    const res = await fetch(lookupUrl, { method: 'GET', redirect: 'follow' });
+    if (res.ok) {
+      const text = await res.text();
+      let json: {
+        ok?: boolean;
+        error?: string;
+        mode?: string;
+        records?: Partial<SheetRecord>[];
+        pendingSubmissions?: ParentLookupSubmission[];
+      } | null = null;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        json = null;
+      }
+
+      if (json && json.ok === false) {
+        serverError = new Error(json.error || 'Gagal menyemak rekod murid daripada Google Sheet.');
+      } else if (json && json.ok && Array.isArray(json.records)) {
+        const records = json.records.map((r, idx) => mapRawLookupRecord(r, idx, 'lookup'));
+        const pending = Array.isArray(json.pendingSubmissions)
+          ? json.pendingSubmissions
+          : [];
+        return {
+          source: 'apps_script_lookup',
+          records,
+          pendingSubmissions: pending,
+          fetchedAt: nowStr
+        };
+      }
+    }
+  } catch (err) {
+    serverError = err instanceof Error ? err : new Error('Gagal menghubungi pelayan semakan.');
+  }
+
+  // 2) Graceful fallback for existing deployed Apps Script (action=records)
+  try {
+    const allRes = await fetchRecordsViaAppsScript(cleanUrl, options?.preferredTab);
+    const filtered = allRes.records.filter(r => matchesStudentLookupQuery(r, query));
+    return {
+      source: 'apps_script_records',
+      records: filtered,
+      pendingSubmissions: [],
+      fetchedAt: nowStr
+    };
+  } catch (fallbackErr) {
+    // 3) Teacher preview local fallback if Apps Script unreachable
+    if (options?.previewLocalRecords) {
+      const matched = options.previewLocalRecords.filter(r => matchesStudentLookupQuery(r, query));
+      return {
+        source: 'preview_local',
+        records: matched,
+        pendingSubmissions: [],
+        fetchedAt: nowStr
+      };
+    }
+    throw serverError || (fallbackErr instanceof Error ? fallbackErr : new Error('Gagal menyemak rekod murid buat masa ini.'));
+  }
+}
+
 export function generateParentAppsScriptCode(spreadsheetId?: string): string {
   const targetIdLine = spreadsheetId
     ? `var SPREADSHEET_ID = '${spreadsheetId}';`
@@ -1233,7 +1425,8 @@ export function generateParentAppsScriptCode(spreadsheetId?: string): string {
   return `// =========================================================================
 // SKRIP RASMI PAJSK SKAUK (PORTAL IBU BAPA + SANDARAN BACAAN GURU MERENTAS KOMPUTER)
 // 1. doPost: Simpan kiriman ibu bapa ke Tab "Semakan Ibu Bapa" & lampiran ke Google Drive
-// 2. doGet (?action=records): Membekalkan rekod murid kepada semua guru secara automatik apabila Firebase mencapai had kuota
+// 2. doGet (?action=lookup&q=...): Semakan pantas & peribadi rekod seorang anak oleh ibu bapa
+// 3. doGet (?action=records): Membekalkan rekod murid kepada semua guru apabila Firebase mencapai had kuota
 // =========================================================================
 ${targetIdLine}
 var TAB_SEMAKAN = 'Semakan Ibu Bapa';
@@ -1359,12 +1552,50 @@ function doPost(e) {
   }
 }
 
+function normIc_(val) {
+  return String(val || '').replace(/\\D/g, '');
+}
+
+function normNama_(val) {
+  return String(val || '').toUpperCase().replace(/[^A-Z0-9\\s]/g, ' ').replace(/\\s+/g, ' ').trim();
+}
+
+function sepadanCarianMurid_(nama, noKp, rawQuery) {
+  var q = String(rawQuery || '').trim();
+  if (!q) return false;
+  var qDigits = normIc_(q);
+  var hasLetters = /[a-zA-Z]/.test(q);
+  if (!hasLetters && qDigits.length >= 6) {
+    return normIc_(noKp) === qDigits;
+  }
+  var qNama = normNama_(q);
+  if (qNama.length < 3) return false;
+  var rNama = normNama_(nama);
+  if (!rNama) return false;
+  if (rNama === qNama || rNama.indexOf(qNama) !== -1) return true;
+  var tokens = qNama.split(' ').filter(function(t) { return t.length >= 2; });
+  if (tokens.length >= 2) {
+    for (var t = 0; t < tokens.length; t++) {
+      if (rNama.indexOf(tokens[t]) === -1) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 function doGet(e) {
   try {
     var action = (e && e.parameter && e.parameter.action) ? String(e.parameter.action).trim() : '';
-    if (action !== 'records') {
+    if (action !== 'records' && action !== 'lookup') {
       return ContentService
         .createTextOutput(JSON.stringify({ ok: true, message: 'Portal Ibu Bapa & Sandaran Bacaan PAJSK SKAUK Aktif' }))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+
+    var lookupQuery = (e && e.parameter && e.parameter.q) ? String(e.parameter.q).trim() : '';
+    if (action === 'lookup' && !lookupQuery) {
+      return ContentService
+        .createTextOutput(JSON.stringify({ ok: false, error: 'Sila masukkan No. KP / MyKid atau Nama Penuh murid.' }))
         .setMimeType(ContentService.MimeType.JSON);
     }
 
@@ -1438,10 +1669,15 @@ function doGet(e) {
           updatedStr = String(updatedRaw || '');
         }
 
+        var rowNoKp = String(row[2] || '').trim();
+        if (action === 'lookup' && !sepadanCarianMurid_(nama, rowNoKp, lookupQuery)) {
+          continue;
+        }
+
         records.push({
           id: String(row[0] || '').trim() || ('sheet_row_' + (i + 2)),
           nama: nama.toUpperCase(),
-          noKp: String(row[2] || '').trim(),
+          noKp: rowNoKp,
           aliran: String(row[3] || '').trim() || 'Tahun 1',
           kelas: String(row[4] || '').trim() || 'UIAM',
           bahagian: String(row[5] || '').trim() || 'Unit Beruniform',
@@ -1463,6 +1699,57 @@ function doGet(e) {
         });
       }
       records.reverse();
+    }
+
+    if (action === 'lookup') {
+      var pendingSubmissions = [];
+      var semakanSheet = ss.getSheetByName(TAB_SEMAKAN);
+      if (semakanSheet && semakanSheet.getLastRow() >= 2) {
+        var sLastCol = Math.min(Math.max(semakanSheet.getLastColumn(), 15), 19);
+        var sValues = semakanSheet.getRange(2, 1, semakanSheet.getLastRow() - 1, sLastCol).getValues();
+        for (var j = 0; j < sValues.length; j++) {
+          var sRow = sValues[j];
+          var sNama = String(sRow[3] || '').trim();
+          var sNoKp = String(sRow[4] || '').trim();
+          var sStatus = String(sRow[2] || 'MENUNGGU SEMAKAN').trim().toUpperCase();
+          if (sStatus === 'DISAHKAN') continue;
+          if (!sepadanCarianMurid_(sNama, sNoKp, lookupQuery)) continue;
+
+          var sDate = parseTarikhAktiviti_(sRow[9]);
+          pendingSubmissions.push({
+            id: String(sRow[0] || '').trim() || ('sub_row_' + (j + 2)),
+            tarikhHantar: formatSelTarikh_(sRow[1]),
+            statusSemakan: sStatus,
+            nama: sNama.toUpperCase(),
+            noKp: sNoKp,
+            aliran: String(sRow[5] || '').trim() || 'Tahun 1',
+            kelas: String(sRow[6] || '').trim() || 'UIAM',
+            bahagian: String(sRow[7] || '').trim() || 'Unit Beruniform',
+            pertandingan: String(sRow[8] || '').trim().toUpperCase(),
+            jenisTarikh: sDate.jenisTarikh,
+            tarikhMula: sDate.tarikhMula,
+            tarikhTamat: sDate.tarikhTamat,
+            statusPertandingan: String(sRow[10] || '').trim() || 'KPM',
+            peringkat: String(sRow[11] || '').trim() || 'Daerah',
+            pencapaian: String(sRow[12] || '').trim() || 'Penyertaan',
+            tahunKalendar: String(sRow[13] || '').trim() || String(new Date().getFullYear()),
+            suratPengiktirafanNama: sRow.length > 15 ? String(sRow[15] || '').trim() : '',
+            suratPengiktirafanData: sRow.length > 16 ? String(sRow[16] || '').trim() : '',
+            sijilMuridNama: sRow.length > 17 ? String(sRow[17] || '').trim() : '',
+            sijilMuridData: sRow.length > 18 ? String(sRow[18] || '').trim() : ''
+          });
+        }
+        pendingSubmissions.reverse();
+      }
+
+      return ContentService
+        .createTextOutput(JSON.stringify({
+          ok: true,
+          mode: 'lookup',
+          records: records,
+          pendingSubmissions: pendingSubmissions
+        }))
+        .setMimeType(ContentService.MimeType.JSON);
     }
 
     return ContentService

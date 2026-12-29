@@ -240,12 +240,14 @@ type BulkStudentRow = {
 export default function App() {
   const urlSearchParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
   const isParentMode = urlSearchParams?.get('mod') === 'ibubapa';
+  const parentTabParam: 'semak' | 'hantar' = urlSearchParams?.get('papar') === 'semak' ? 'semak' : 'hantar';
   const parentEndpointParam = (urlSearchParams?.get('ep') || '').trim();
   const sheetIdParam = (urlSearchParams?.get('sheet') || '').trim();
   const sheetTabParam = (urlSearchParams?.get('tab') || '').trim();
 
   const [activeView, setActiveView] = useState<'dashboard' | 'kemasukan' | 'senarai' | 'semakan'>('dashboard');
   const [previewParentPortal, setPreviewParentPortal] = useState(false);
+  const [previewParentTab, setPreviewParentTab] = useState<'semak' | 'hantar'>('semak');
   const [rekodPajsk, setRekodPajsk] = useState<RecordData[]>([]);
   const [loading, setLoading] = useState(!isParentMode);
   const [saving, setSaving] = useState(false);
@@ -2480,6 +2482,9 @@ export default function App() {
           senaraiAliran={senaraiAliran}
           senaraiStatusPertandingan={senaraiStatusPertandingan}
           normalizeStatus={normalizeStatus}
+          formatTarikhPaparan={formatTarikhPaparan}
+          initialTab={isParentMode ? parentTabParam : previewParentTab}
+          previewLocalRecords={previewParentPortal && !isParentMode ? rekodPajsk : undefined}
           onPreviewSurat={(info) => setPreviewSuratModal(info)}
           onExitPreview={previewParentPortal && !isParentMode ? () => setPreviewParentPortal(false) : undefined}
         />
@@ -5511,7 +5516,10 @@ export default function App() {
             onEditBeforeApprove={handleEditBeforeApproveParentSubmission}
             onRejectOrDelete={handleRejectOrDeleteParentSubmission}
             onPreviewSurat={(info) => setPreviewSuratModal(info)}
-            onOpenPreviewParentPortal={() => setPreviewParentPortal(true)}
+            onOpenPreviewParentPortal={(tab = 'hantar') => {
+              setPreviewParentTab(tab);
+              setPreviewParentPortal(true);
+            }}
             onOpenSheetModal={() => setShowSheetModal(true)}
             onGoogleSignIn={() => { void handleGoogleSignIn(); }}
             normalizeStatus={normalizeStatus}

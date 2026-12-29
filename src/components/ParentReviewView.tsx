@@ -2,7 +2,7 @@ import React, { useState, useMemo } from 'react';
 import {
   Inbox, Share2, Code2, Copy, Check, RefreshCw, Eye, CheckCircle2, XCircle,
   Edit3, Trash2, ExternalLink, FileSpreadsheet, Paperclip, Clock, AlertTriangle,
-  Link2, X, Loader2, ShieldCheck, Calendar, UserCheck, PlusCircle
+  Link2, X, Loader2, ShieldCheck, Calendar, UserCheck, PlusCircle, Search
 } from 'lucide-react';
 import {
   SheetConfig,
@@ -25,7 +25,7 @@ interface ParentReviewViewProps {
   onEditBeforeApprove: (sub: ParentSubmission) => void;
   onRejectOrDelete: (sub: ParentSubmission, action: 'reject' | 'delete') => void;
   onPreviewSurat: (info: { nama: string; data: string; pertandingan?: string; murid?: string }) => void;
-  onOpenPreviewParentPortal: () => void;
+  onOpenPreviewParentPortal: (tab?: 'semak' | 'hantar') => void;
   onOpenSheetModal: () => void;
   onGoogleSignIn: () => void;
   normalizeStatus: (status?: string) => 'KPM' | 'LUAR KPM (PENGIKTIRAFAN)' | 'LUAR KPM';
@@ -59,6 +59,7 @@ export default function ParentReviewView({
     setUrlDraft(parentScriptUrl);
   }, [parentScriptUrl]);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [copiedLookupLink, setCopiedLookupLink] = useState(false);
   const [copiedScript, setCopiedScript] = useState(false);
   const [showScriptModal, setShowScriptModal] = useState(false);
   const [statusFilter, setStatusFilter] = useState<'MENUNGGU SEMAKAN' | 'DISAHKAN' | 'DITOLAK' | 'SEMUA'>('MENUNGGU SEMAKAN');
@@ -69,6 +70,11 @@ export default function ParentReviewView({
     const base = `${window.location.origin}${window.location.pathname}`;
     return `${base}?mod=ibubapa&ep=${encodeURIComponent(cleanScript)}`;
   }, [parentScriptUrl]);
+
+  const shareableLookupLink = useMemo(() => {
+    if (!shareableParentLink) return '';
+    return `${shareableParentLink}&papar=semak`;
+  }, [shareableParentLink]);
 
   const counts = useMemo(() => {
     const menunggu = submissions.filter(s => s.statusSemakan === 'MENUNGGU SEMAKAN').length;
@@ -97,6 +103,13 @@ export default function ParentReviewView({
     navigator.clipboard.writeText(shareableParentLink);
     setCopiedLink(true);
     setTimeout(() => setCopiedLink(false), 2500);
+  };
+
+  const handleCopyLookupLink = () => {
+    if (!shareableLookupLink) return;
+    navigator.clipboard.writeText(shareableLookupLink);
+    setCopiedLookupLink(true);
+    setTimeout(() => setCopiedLookupLink(false), 2500);
   };
 
   const handleCopyScriptCode = () => {
@@ -131,7 +144,16 @@ export default function ParentReviewView({
 
           <button
             type="button"
-            onClick={onOpenPreviewParentPortal}
+            onClick={() => onOpenPreviewParentPortal('semak')}
+            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-black uppercase tracking-wider shadow-sm transition-all cursor-pointer"
+          >
+            <Search className="w-4 h-4" />
+            <span>Pratonton Semakan Anak</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenPreviewParentPortal('hantar')}
             className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-black uppercase tracking-wider shadow-sm transition-all cursor-pointer"
           >
             <Eye className="w-4 h-4 text-amber-400" />
@@ -183,23 +205,44 @@ export default function ParentReviewView({
         </form>
 
         {shareableParentLink ? (
-          <div className="p-4 rounded-2xl bg-emerald-50/80 border border-emerald-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-            <div className="min-w-0">
-              <span className="text-[10px] font-black uppercase tracking-widest text-emerald-800 block">
-                Pautan Khas Untuk Dikongsi Kepada Ibu Bapa (WhatsApp / Telegram Sekolah):
-              </span>
-              <p className="text-xs font-mono font-bold text-slate-800 truncate mt-1" title={shareableParentLink}>
-                {shareableParentLink}
-              </p>
+          <div className="space-y-3">
+            <div className="p-4 rounded-2xl bg-sky-50/80 border border-sky-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="min-w-0">
+                <span className="text-[10px] font-black uppercase tracking-widest text-sky-800 block">
+                  Pautan Semakan Rekod Anak (Untuk Ibu Bapa Rujuk &amp; Cetak Slip):
+                </span>
+                <p className="text-xs font-mono font-bold text-slate-800 truncate mt-1" title={shareableLookupLink}>
+                  {shareableLookupLink}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleCopyLookupLink}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-black uppercase tracking-wider transition-all cursor-pointer shrink-0 shadow-xs"
+              >
+                {copiedLookupLink ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                <span>{copiedLookupLink ? 'Pautan Disalin!' : 'Salin Pautan Semakan'}</span>
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={handleCopyParentLink}
-              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black uppercase tracking-wider transition-all cursor-pointer shrink-0 shadow-xs"
-            >
-              {copiedLink ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-              <span>{copiedLink ? 'Pautan Disalin!' : 'Salin Pautan Ibu Bapa'}</span>
-            </button>
+
+            <div className="p-4 rounded-2xl bg-emerald-50/80 border border-emerald-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="min-w-0">
+                <span className="text-[10px] font-black uppercase tracking-widest text-emerald-800 block">
+                  Pautan Borang Hantar Pencapaian Baharu (WhatsApp / Telegram Sekolah):
+                </span>
+                <p className="text-xs font-mono font-bold text-slate-800 truncate mt-1" title={shareableParentLink}>
+                  {shareableParentLink}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleCopyParentLink}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black uppercase tracking-wider transition-all cursor-pointer shrink-0 shadow-xs"
+              >
+                {copiedLink ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                <span>{copiedLink ? 'Pautan Disalin!' : 'Salin Pautan Borang'}</span>
+              </button>
+            </div>
           </div>
         ) : (
           <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-xs text-slate-600 flex items-center justify-between gap-3 flex-wrap">
@@ -537,7 +580,7 @@ export default function ParentReviewView({
                     Panduan & Kod Google Apps Script (3 Langkah)
                   </h3>
                   <p className="text-[11px] font-bold text-indigo-700">
-                    Menghantar kiriman ibu bapa ke Tab "{PARENT_REVIEW_TAB_NAME}" &amp; mengaktifkan sandaran bacaan guru merentas komputer
+                    Menyokong borang ibu bapa, semakan pantas rekod anak (?action=lookup), &amp; sandaran bacaan guru
                   </p>
                 </div>
               </div>
